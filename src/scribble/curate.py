@@ -441,6 +441,18 @@ def run_curate(args):
             "merged_from"
         ] = "|".join(group)
 
+        adata.uns["scribble_lineage"][target][
+            "curation_tag"
+        ] = tag
+
+        adata.uns["scribble_lineage"][target][
+            "source"
+        ] = "curate"
+
+        adata.uns["scribble_lineage"][target][
+            "refinement_source"
+        ] = "curate_target"
+
 
     print("\n[CURATED CLUSTERS AFTER MERGE]")
     print(
@@ -617,7 +629,7 @@ def run_curate(args):
             "parent_clusters": cluster,
             "n_parent_clusters": 1,
             "source": "unmodified",
-            "curation_tag": tag,
+            "curation_tag": ""
         })
 
     if rows:
