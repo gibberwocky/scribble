@@ -66,12 +66,12 @@ def run_curate(args):
     input_file = Path(args.input)
     tag = datetime.now().strftime("%Y%m%d_%H%M%S")
     manifest_file = (MANIFEST_DIR / f"{input_file.stem}_curate_{tag}_manifest.json")
-    umap_png_file = PLOT_DIR / "UMAP_curate_cluster.png"
-    markers_file = (TABLE_DIR / "curate_markers.xlsx")
-    curate_report_file = (TABLE_DIR / "curation_report.tsv")
-    curation_lineage_file = (TABLE_DIR / "curation_lineage.tsv")
-    all_markers_file = (TABLE_DIR / "all_curate_markers.tsv")
-    reassignments_file = (TABLE_DIR / "curate_cluster_reassignments.tsv")
+    umap_png_file = PLOT_DIR / f"UMAP_curate_cluster_{tag}.png"
+    markers_file = (TABLE_DIR / f"curate_markers_{tag}.xlsx")
+    curate_report_file = (TABLE_DIR / f"curation_report_{tag}.tsv")
+    curation_lineage_file = (TABLE_DIR / f"curation_lineage_{tag}.tsv")
+    all_markers_file = (TABLE_DIR / f"all_curate_markers_{tag}.tsv")
+    reassignments_file = (TABLE_DIR / f"curate_cluster_reassignments_{tag}.tsv")
 
     print(f"Loading AnnData → {input_file}")
     adata = sc.read(input_file)
