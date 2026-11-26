@@ -46,7 +46,7 @@ def run_annotate(args):
         if args.plot_prefix
         else ""
     )
-    umap_file = PLOT_DIR / f"{plot_prefix}UMAP_{args.label}.png"
+    umap_file = PLOT_DIR / f"{plot_prefix}UMAP_{args.label}.svg"
 
     output_file = input_file.with_name(
         f"{input_file.stem}_annotated.h5ad"
@@ -486,7 +486,7 @@ def run_annotate(args):
                 show=False
             )
 
-            dotplot_file = PLOT_DIR / f"{plot_prefix}dotplot_{args.label}_{args.plot_markers}.png"
+            dotplot_file = PLOT_DIR / f"{plot_prefix}dotplot_{args.label}_{args.plot_markers}.svg"
             plt.savefig(
                 dotplot_file,
                 dpi=300,
@@ -520,7 +520,7 @@ def run_annotate(args):
                     (
                         f"{plot_prefix}UMAP_"
                         f"{safe_name(cell_type)}_"
-                        f"{safe_name(gene)}.png"
+                        f"{safe_name(gene)}.svg"
                     )
                 )
 
