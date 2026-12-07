@@ -20,3 +20,9 @@ data/
 
 # notebooks
 .ipynb_checkpoints/
+
+# agents
+.agents
+
+# audits
+AUDIT.md
