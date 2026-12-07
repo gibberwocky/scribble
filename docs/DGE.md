@@ -2,9 +2,9 @@
 
 ## Purpose
 
-The `DGE` script performs pseudobulk differential expression (DE) analysis and gene set enrichment analysis (GSEA) for annotated cell populations.
+The `DGE` script (`scripts/DGE_v3.py`) performs pseudobulk differential expression (DE) analysis and gene set enrichment analysis (GSEA) for annotated cell populations.
 
-Cells are aggregated to the sample level, statistical testing is performed using either PyDESeq2 or edgeR, and pathway enrichment is assessed using pre-ranked GSEA with gseapy. The module also generates extensive model diagnostics, QC reports, sample-level PCA analyses, and fit-quality assessments.
+Cells are aggregated to the sample level, statistical testing is performed using either PyDESeq2 or edgeR, and pathway enrichment is assessed using pre-ranked GSEA with gseapy (from local GMT files or Enrichr libraries). The module also generates model diagnostics, QC reports, sample-level PCA analyses, contrast depth-confounding checks, and cross-cell-type global BH-FDR summaries.
 
 This module is intended for downstream biological interpretation of annotated cell populations rather than routine preprocessing.
 
@@ -102,8 +102,17 @@ DGE
 
 | Parameter | Default | Description |
 |------------|----------|-------------|
-| `--min_gene_count` | 10 | Minimum pseudobulk count required for a gene to be considered expressed. |
-| `--min_gene_samples` | 3 | Minimum number of samples in which a gene must satisfy `min_gene_count`. |
+| `--min_gene_count` | 10 | Minimum pseudobulk count at median library size (converted to a library-size-aware CPM threshold). |
+| `--min_gene_samples` | None (auto) | Minimum number of samples meeting the CPM threshold (defaults to automatic group-size-aware selection, capped at the smaller contrast group size). |
+| `--min_total_count` | 15 | Minimum total pseudobulk count across retained samples for a gene. |
+
+### Covariate Typing & Shrinkage
+
+| Parameter | Default | Description |
+|------------|----------|-------------|
+| `--categorical_covariates` | None | Model covariates to explicitly treat as categorical blocking factors (in addition to contrast variable and standard blocking columns such as `donor`, `batchInfo`, `sex`). |
+| `--continuous_covariates` | None | Model covariates to explicitly keep as continuous numeric predictors. |
+| `--lfc_shrink` | False | For PyDESeq2, also compute shrunken log2 fold changes (`log2FoldChange_shrunk`) for effect-size cutoff tables while preserving unshrunk MLE statistics for GSEA. |
 
 ### Pseudobulk Inclusion
 
@@ -118,12 +127,17 @@ DGE
 |------------|----------|-------------|
 | `--min_informative_donors` | 3 | Minimum donors represented in both contrast groups. |
 | `--require_informative_donors` | True | Require sufficient donor overlap before DE analysis proceeds. Use `--no-require_informative_donors` to disable. |
+| `--drop_singleton_unpaired_donors` | True | Drop leverage-1 single-sample unpaired donors when `donor` is in the model formula. |
+| `--collapse_donor_replicates` | False | Collapse within-donor replicate samples per contrast level to avoid fixed-effect pseudoreplication. |
 
-### Gene Set Enrichment Analysis
+### Gene Set Enrichment Analysis & Reproducibility
 
 | Parameter | Default | Description |
 |------------|----------|-------------|
+| `--gene_sets_dir` | None | Directory of local version-pinned `.gmt` files for offline reproducible GSEA. |
+| `--gene_sets_json` | None | JSON file mapping gene-set collection names to local `.gmt` paths or Enrichr library names. |
 | `--gsea_permutations` | 10000 | Number of permutations used by GSEA. |
+| `--seed` | 0 | Random seed applied across Python, NumPy, R, and GSEApy. |
 
 ### Parallelisation
 

@@ -19,6 +19,11 @@ def restore_counts(adata):
 
     # Map cells to indices
     full_obs_names = pd.Index(adata.uns["obs_full_names"])
+    if not full_obs_names.is_unique:
+        raise ValueError(
+            "obs_full_names in adata.uns contains duplicate cell barcodes; "
+            "cannot unambiguously restore raw counts."
+        )
     cell_idx = full_obs_names.get_indexer(adata.obs_names)
 
     if (cell_idx < 0).any():
@@ -120,15 +125,19 @@ def compute_markers(sc, pd, np, adata_de, args, groupby, min_cluster_size=None):
     ].index
 
     if len(valid) < 2:
-
         print(
             f"[Markers] Skipping {groupby}: "
             f"fewer than two groups with >={min_cluster_size} cells"
         )
-
         return {}
 
-    adata_de = adata_de[adata_de.obs[groupby].isin(valid)].copy()
+    # Output message if any clusters are small
+    small_clusters = cluster_sizes[cluster_sizes < min_cluster_size].index
+    for label in small_clusters:
+        print(f"Cluster {label}: {cluster_sizes[label]} cells")
+
+    # Commented the following out as it removes small clusters, but these would still benefit from marker detection, above warning highlights the issue to the user
+    #adata_de = adata_de[adata_de.obs[groupby].isin(valid)].copy()
 
     adata_de.obs[groupby] = adata_de.obs[groupby].astype("category")
 

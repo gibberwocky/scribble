@@ -365,6 +365,35 @@ GitHub: https://github.com/gibberwocky/scribble
     curate_parser.add_argument("--high_reassignment", type=float, default=0.30)
 
 
+    # -------------- Curate ------------
+    isolate_parser = subparsers.add_parser("isolate",
+        description="""
+        [WIP] Isolate cells from selected clusters, re-process and cluster.
+        """)
+    isolate_parser.add_argument("--project_dir", required=True,
+        help="Project directory containing scribble/ subfolders")
+    isolate_parser.add_argument("--input", required=True,
+        help="Input AnnData (.h5ad) file (generated with scribble refine or curate)")
+    isolate_parser.add_argument("--clusters", nargs="+", required=True,
+        help="List of clusters whose cells are to be isolated")
+    isolate_parser.add_argument("--samples", nargs="+", default=None)
+    isolate_parser.add_argument("--cluster_field", default="curated_cluster",
+        help=("Field in AnnData containing clusters to isolate cells from"))
+    isolate_parser.add_argument("--output_prefix", required=True)
+    isolate_parser.add_argument("--batch", default="sample")
+    isolate_parser.add_argument("--skip_integration", action="store_true")
+    isolate_parser.add_argument("--hvgs", type=int, default=3000)
+    isolate_parser.add_argument("--npcs", type=int, default=50)
+    isolate_parser.add_argument("--neighbors", type=int, default=15)
+    isolate_parser.add_argument("--theta", type=float, default=1)
+    isolate_parser.add_argument("--nmarkers", type=int, default=100)
+    isolate_parser.add_argument("--ignore_saved_params", action="store_true",
+        help="Ignore parameters from cluster step stored in the AnnData and use CLI arguments instead")
+    isolate_parser.add_argument("--manifest",
+        help="Load parameters from a previous Scribble JSON manifest")
+
+
+
     # -------------- Metadata ------------
     metadata_parser = subparsers.add_parser("metadata", help="Update AnnData metadata")
     metadata_parser.add_argument("--project_dir", required=True,
@@ -379,7 +408,7 @@ GitHub: https://github.com/gibberwocky/scribble
     # ------------- Map to atlas ---------
     map_parser = subparsers.add_parser("map",
         description="""
-        Map query (e.g. organoid) data onto a reference atlas using scANVI.
+        [WIP] Map query (e.g. organoid) data onto a reference atlas using scANVI.
 
         This command performs:
           - gene space harmonisation between reference and query
@@ -499,7 +528,7 @@ GitHub: https://github.com/gibberwocky/scribble
     similarity_parser = subparsers.add_parser(
         "similarity",
         description="""
-    Perform a pairwise similarity analysis of pseudobulked samples
+    [WIP] Perform a pairwise similarity analysis of pseudobulked samples
     across input h5ad files.
 
     Implements Pearson and Spearman correlation metrics, returning
@@ -522,7 +551,7 @@ GitHub: https://github.com/gibberwocky/scribble
     proteins_parser = subparsers.add_parser(
         "proteins",
         description="""
-    Generate expression summaries for a list of proteins.
+    [WIP] enerate expression summaries for a list of proteins.
     """
     )
     proteins_parser.add_argument("--project_dir", required=True,
@@ -572,7 +601,7 @@ GitHub: https://github.com/gibberwocky/scribble
     premonod_parser = subparsers.add_parser(
         "premonod",
         description="""
-    Prepare data for analysis with monod.
+    [WIP] Prepare data for analysis with monod.
 
     An annotated AnnData file is written with the suffix
     '_monod.h5ad'.
@@ -628,6 +657,7 @@ GitHub: https://github.com/gibberwocky/scribble
         "cluster": ("scribble.cluster", "run_cluster"),
         "evaluate": ("scribble.evaluate", "run_evaluate"),
         "refine": ("scribble.refine", "run_refine"),
+        "isolate": ("scribble.isolate", "run_isolate"),
         "curate": ("scribble.curate", "run_curate"),
         "metadata": ("scribble.metadata", "run_metadata"),
         "map": ("scribble.map", "run_map"),

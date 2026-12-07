@@ -1,4 +1,13 @@
 #!/usr/bin/env python
+# DEPRECATED: Legacy IL17A-vs-veh-specific DGE script.
+# Use `scripts/DGE_v3.py` for all new pseudobulk DE and GSEA analyses.
+import warnings
+
+warnings.warn(
+    "scripts/DGE.py is deprecated and hardcoded to IL17A vs veh; use scripts/DGE_v3.py instead.",
+    DeprecationWarning,
+    stacklevel=1,
+)
 #
 # Returns:
 #   <celltype>_DE_GSEA_summary.csv                      Summary of DE and GSEA analyses

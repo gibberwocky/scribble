@@ -304,20 +304,11 @@ def classify_gene_table(df, analyses, reference, args):
     ref_p = numeric(out[f"{reference}_pval"])
     ref_stat = numeric(out[f"{reference}_stat"])
 
-    sig_col = (
-        f"{reference}_significant"
+    out["reference_significant"] = (
+        ref_fdr.lt(args.fdr)
+        .fillna(False)
+        .astype(bool)
     )
-
-    if sig_col in out.columns:
-        out["reference_significant"] = (
-            out[sig_col]
-            .fillna(False)
-            .astype(bool)
-        )
-    else:
-        out["reference_significant"] = (
-            ref_fdr.lt(args.concordance_fdr)
-        )
 
     out["reference_reportable_effect"] = (
         ref_lfc.abs().ge(args.min_abs_log2fc)
@@ -393,11 +384,13 @@ def classify_gene_table(df, analyses, reference, args):
 
     potential_subset_specific = (
         ~out["reference_significant"]
+        & ~meaningful_discordance
         & out["n_potential_subset_specific_hits"].gt(0)
     )
 
     supported_subset_hit = (
         ~out["reference_significant"]
+        & ~meaningful_discordance
         & ~potential_subset_specific
         & out["n_supported_subset_hits"].gt(0)
     )
@@ -405,14 +398,14 @@ def classify_gene_table(df, analyses, reference, args):
     out.loc[ref_concordant, "report_category"] = (
         "REFERENCE_HIT_CONCORDANT"
     )
-    out.loc[meaningful_discordance, "report_category"] = (
-        "MEANINGFUL_DISCORDANCE"
-    )
     out.loc[supported_subset_hit, "report_category"] = (
         "SUPPORTED_SUBSET_HIT"
     )
     out.loc[potential_subset_specific, "report_category"] = (
         "POTENTIAL_SUBSET_SPECIFIC"
+    )
+    out.loc[meaningful_discordance, "report_category"] = (
+        "MEANINGFUL_DISCORDANCE"
     )
 
     # Ranking score is only for ordering report tables, not inference.
@@ -535,20 +528,11 @@ def classify_pathway_table(df, analyses, reference, args):
     ref_nes = numeric(out[f"{reference}_NES"])
     ref_fdr = numeric(out[f"{reference}_FDR q-val"])
 
-    sig_col = (
-        f"{reference}_significant"
+    out["reference_significant"] = (
+        ref_fdr.lt(args.fdr)
+        .fillna(False)
+        .astype(bool)
     )
-
-    if sig_col in out.columns:
-        out["reference_significant"] = (
-            out[sig_col]
-            .fillna(False)
-            .astype(bool)
-        )
-    else:
-            out["reference_significant"] = (
-                ref_fdr.lt(args.concordance_fdr)
-            )
 
     out["reference_reportable_NES"] = (
         ref_nes.abs().ge(args.min_abs_nes)
@@ -619,11 +603,13 @@ def classify_pathway_table(df, analyses, reference, args):
 
     potential_subset_specific = (
         ~out["reference_significant"]
+        & ~meaningful_discordance
         & out["n_potential_subset_specific_hits"].gt(0)
     )
 
     supported_subset_hit = (
         ~out["reference_significant"]
+        & ~meaningful_discordance
         & ~potential_subset_specific
         & out["n_supported_subset_hits"].gt(0)
     )
@@ -631,14 +617,14 @@ def classify_pathway_table(df, analyses, reference, args):
     out.loc[ref_concordant, "report_category"] = (
         "REFERENCE_HIT_CONCORDANT"
     )
-    out.loc[meaningful_discordance, "report_category"] = (
-        "MEANINGFUL_DISCORDANCE"
-    )
     out.loc[supported_subset_hit, "report_category"] = (
         "SUPPORTED_SUBSET_HIT"
     )
     out.loc[potential_subset_specific, "report_category"] = (
         "POTENTIAL_SUBSET_SPECIFIC"
+    )
+    out.loc[meaningful_discordance, "report_category"] = (
+        "MEANINGFUL_DISCORDANCE"
     )
 
     out["report_priority"] = (

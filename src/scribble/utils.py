@@ -1,11 +1,16 @@
 #!/usr/bin/env python
 
+import os
+import sys
+import platform
+import json
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import importlib.metadata
 from scipy.stats import entropy
-import json
 from datetime import datetime
+
 
 def serializable_args(args):
     params = vars(args).copy()
@@ -19,12 +24,41 @@ def write_run_manifest(
     inputs=None,
     outputs=None,
 ):
+    package_versions = {}
+
+    for dist in importlib.metadata.distributions():
+
+        try:
+            package_versions[
+                dist.metadata["Name"]
+            ] = dist.version
+
+        except Exception:
+            pass
+
+
     manifest = {
         "module": module,
         "timestamp": datetime.now().isoformat(),
         "parameters": serializable_args(args),
         "inputs": inputs or {},
         "outputs": outputs or {},
+        "environment": {
+            "platform": platform.platform(),
+            "executable": sys.executable,
+            "python_version": ".".join(
+                map(
+                    str,
+                    sys.version_info[:3]
+                )
+            ),
+            "installed_packages": dict(
+                sorted(
+                    package_versions.items(),
+                    key=lambda x: x[0].lower()
+                )
+            ),
+        },
     }
 
     with open(manifest_file, "w") as handle:

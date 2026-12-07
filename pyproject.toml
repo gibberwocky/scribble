@@ -11,7 +11,19 @@ dependencies = [
     "pandas",
     "numpy",
     "scipy",
-    "matplotlib"
+    "matplotlib",
+    "seaborn",
+]
+
+[project.optional-dependencies]
+dge = [
+    "pydeseq2",
+    "gseapy",
+    "rpy2",
+    "openpyxl",
+]
+dev = [
+    "pytest",
 ]
 
 [project.scripts]
