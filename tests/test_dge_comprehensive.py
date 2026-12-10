@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""
+Unit and integration tests for `scripts/DGE_comprehensive.py`.
+
+Verifies:
+1. Single-analysis (`--dge_dir`) end-to-end HTML generation with DE, global
+   BH-FDR, shrunken LFC, GSEA, and full `inspection/` diagnostics + PNGs.
+2. Multi-analysis (`--comparison_dir`) end-to-end HTML generation with
+   auto-discovered source `DGE_v3.py` diagnostics, relocated-directory graceful
+   degradation, and `--dge_dirs` / `--dge_names` re-attachment.
+3. Safety & edge cases: `</script>` JSON escaping, `NaN`/`Inf` sanitization,
+   `--max_genes_per_celltype` / `--max_pathways_per_set` prioritization,
+   `--no-embed_pngs`, and zero external CDN dependencies.
+4. Code hygiene: 100% function docstring coverage and 100% CLI `help=` coverage.
+"""
+
+import ast
+import base64
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import DGE_comprehensive as dge_comp  # noqa: E402
+
+
+# Minimal valid 1x1 transparent PNG bytes for testing base64 embedding
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
+def extract_embedded_json(html_text):
+    """Extract and parse the inline `<script id="dge-data" type="application/json">` payload."""
+    m = re.search(
+        r'<script id="dge-data" type="application/json">(.*?)</script>',
+        html_text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Embedded JSON script tag not found in HTML output"
+    return json.loads(m.group(1))
+
+
+def make_synthetic_dge_dir(
+    base_dir,
+    analysis_name="cohort_full",
+    annotation="cell_type_coarse",
+    shift=0.0,
+    include_inspection=True,
+):
+    """Create a realistic synthetic DGE_v3.py output directory for testing."""
+    root = Path(base_dir) / analysis_name
+    root.mkdir(parents=True, exist_ok=True)
+    ann_safe = dge_comp.safe_filename(annotation)
+
+    # 1. Run manifest
+    manifest = {
+        "analysis_name": analysis_name,
+        "annotation": annotation,
+        "method": "pydeseq2",
+        "formula": "~ donor + treatment",
+        "contrast_variable": "treatment",
+        "contrast_test": "Drug",
+        "contrast_reference": "Vehicle",
+    }
+    (root / f"{ann_safe}_run_manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+
+    # 2. Summary CSV with a special-character cell type name
+    cell_specs = [
+        ("CD4+ T / Memory", "CD4_T_Memory", "OK", False, ""),
+        ("Microglia", "Microglia", "REVIEW", True, "contrast_depth_confounded; high_cooks"),
+    ]
+    summary_rows = []
+    for raw_ct, safe_ct, qc, depth_conf, flags in cell_specs:
+        summary_rows.append(
+            {
+                "analysis_name": analysis_name,
+                "method": "pydeseq2",
+                "formula": "~ donor + treatment",
+                "contrast_variable": "treatment",
+                "contrast_test": "Drug",
+                "contrast_reference": "Vehicle",
+                "cell_type": raw_ct,
+                "cell_type_safe": safe_ct,
+                "analysis_status": "OK",
+                "n_samples": 6,
+                "n_genes_tested": 6,
+                "n_FDR_005": 3,
+                "n_global_FDR_005": 2,
+                "qc_status": qc,
+                "qc_flags": flags,
+                "library_size_ratio": 1.8 if qc == "OK" else 4.9,
+                "contrast_depth_confounded": depth_conf,
+                "PC1_variance_pct": 41.2,
+                "PC2_variance_pct": 19.7,
+            }
+        )
+    pd.DataFrame(summary_rows).to_csv(
+        root / f"{annotation}_DE_GSEA_summary.csv", index=False
+    )
+
+    # 3. DE per-cell-type tables + global BH-FDR
+    de_dir = root / "DE" / annotation
+    de_dir.mkdir(parents=True, exist_ok=True)
+    global_de_rows = []
+    for _, safe_ct, _, _, _ in cell_specs:
+        de_df = pd.DataFrame(
+            {
+                "gene": ["APOE", "TREM2", "SPP1", "RPL13", "MALAT1", "BAD</script>GENE"],
+                "baseMean": [1250.5, 420.2, 880.0, 5000.0, 3200.0, 15.0],
+                "log2FoldChange": [
+                    1.85 + shift,
+                    -1.40 + shift,
+                    0.75 + shift,
+                    0.95,
+                    0.05,
+                    np.inf,  # intentional Inf to test JSON sanitization
+                ],
+                "log2FoldChange_shrunk": [
+                    1.62 + shift,
+                    -1.22 + shift,
+                    0.61 + shift,
+                    0.80,
+                    0.02,
+                    np.nan,
+                ],
+                "lfcSE": [0.22, 0.25, 0.19, 0.15, 0.11, np.nan],
+                "stat": [8.4 + shift, -5.6 + shift, 3.9 + shift, 6.3, 0.45, np.nan],
+                "pval": [0.0, 1.2e-7, 1.1e-4, 2.5e-6, 0.65, np.nan],
+                "FDR": [1e-12, 3.6e-7, 2.2e-4, 7.5e-6, 0.81, np.nan],
+            }
+        )
+        de_df.to_csv(de_dir / f"{safe_ct}_all_genes.csv", index=False)
+        for g, fdr_g in zip(de_df["gene"], [2e-12, 7e-7, 5e-4, 1.5e-5, 0.90, np.nan]):
+            global_de_rows.append(
+                {
+                    "cell_type": safe_ct,
+                    "cell_type_safe": safe_ct,
+                    "gene": g,
+                    "FDR_global": fdr_g,
+                }
+            )
+    pd.DataFrame(global_de_rows).to_csv(
+        de_dir / "all_celltypes_global_fdr.csv", index=False
+    )
+
+    # 4. GSEA per-(cell_type, gene_set) tables + global GSEA FDR
+    gsea_global_rows = []
+    for _, safe_ct, _, _, _ in cell_specs:
+        for gs in ("MSigDB_Hallmark_2020", "Reactome_2022"):
+            gdir = root / "GSEA" / annotation / safe_ct / gs
+            gdir.mkdir(parents=True, exist_ok=True)
+            gdf = pd.DataFrame(
+                {
+                    "Term": [
+                        f"{gs}_INTERFERON_ALPHA_RESPONSE",
+                        f"{gs}_OXIDATIVE_PHOSPHORYLATION",
+                        f"{gs}_MYC_TARGETS",
+                    ],
+                    "ES": [0.68, -0.54, 0.22],
+                    "NES": [2.25 + shift * 0.2, -1.92 + shift * 0.2, 0.85],
+                    "NOM p-val": [0.0001, 0.002, 0.41],
+                    "FDR q-val": [0.001, 0.018, 0.62],
+                    "FWER p-val": [0.002, 0.04, 0.99],
+                    "Tag %": ["48.0%", "35.5%", "12.0%"],
+                    "Gene %": ["15.2%", "11.0%", "8.5%"],
+                    "Lead_genes": [
+                        "APOE;SPP1;RPL13",
+                        "TREM2;MALAT1;RPL13",
+                        "MALAT1",
+                    ],
+                }
+            )
+            gdf.to_csv(gdir / "all_pathways.csv", index=False)
+            for term, qg in zip(gdf["Term"], [0.003, 0.045, 0.85]):
+                gsea_global_rows.append(
+                    {
+                        "cell_type": safe_ct,
+                        "cell_type_safe": safe_ct,
+                        "gene_set": gs,
+                        "Term": term,
+                        "FDR_global": qg,
+                    }
+                )
+    pd.DataFrame(gsea_global_rows).to_csv(
+        root / "GSEA" / annotation / "all_pathways_global_fdr.csv", index=False
+    )
+
+    # 5. Optional inspection/ diagnostics directory
+    if include_inspection:
+        for raw_ct, safe_ct, _, _, _ in cell_specs:
+            idir = root / "inspection" / annotation / safe_ct
+            idir.mkdir(parents=True, exist_ok=True)
+            samples = ["S1_Veh", "S2_Veh", "S3_Veh", "S4_Drug", "S5_Drug", "S6_Drug"]
+            pca_df = pd.DataFrame(
+                {
+                    "PC1": [-2.1, -1.8, -1.5, 1.7, 2.0, 1.7],
+                    "PC2": [0.5, -0.4, 0.1, 0.6, -0.3, -0.5],
+                    "donor": ["D1", "D2", "D3", "D1", "D2", "D3"],
+                    "treatment": ["Vehicle", "Vehicle", "Vehicle", "Drug", "Drug", "Drug"],
+                    "n_cells": [120, 140, 110, 130, 150, 125],
+                    "library_size": [52000, 61000, 48000, 59000, 64000, 55000],
+                },
+                index=samples,
+            )
+            pca_df.to_csv(idir / "pca.csv")
+
+            corr_mat = np.full((6, 6), 0.91)
+            np.fill_diagonal(corr_mat, 1.0)
+            pd.DataFrame(corr_mat, index=samples, columns=samples).to_csv(
+                idir / "sample_correlation.csv"
+            )
+
+            sqc_df = pd.DataFrame(
+                {
+                    "donor": ["D1", "D2", "D3", "D1", "D2", "D3"],
+                    "treatment": ["Vehicle", "Vehicle", "Vehicle", "Drug", "Drug", "Drug"],
+                    "n_cells": [120, 140, 110, 130, 150, 125],
+                    "library_size": [52000, 61000, 48000, 59000, 64000, 55000],
+                    "size_factor": [0.95, 1.08, 0.89, 1.04, 1.12, 0.96],
+                    "n_detected_genes": [4200, 4350, 4100, 4300, 4420, 4250],
+                    "cooks_q99": [0.42, 0.38, 0.51, 0.44, 0.39, 0.47],
+                },
+                index=samples,
+            )
+            sqc_df.to_csv(idir / "sample_qc.csv")
+
+            (idir / "diagnostics.txt").write_text(
+                f"Cell type: {raw_ct}\nSamples: 6\nQC status: OK\n",
+                encoding="utf-8",
+            )
+            (idir / "dispersion.png").write_bytes(TINY_PNG)
+            (idir / "cooks_by_sample.png").write_bytes(TINY_PNG)
+
+    return root
+
+
+def make_synthetic_comparison_dir(base_dir, src_dirs, analysis_names, annotation="cell_type_coarse"):
+    """Create a synthetic DGE_compare.py directory referencing `src_dirs`."""
+    comp_dir = Path(base_dir) / "comparison_out"
+    (comp_dir / "DE").mkdir(parents=True, exist_ok=True)
+    (comp_dir / "GSEA").mkdir(parents=True, exist_ok=True)
+
+    manifest = {
+        "comparison_name": "Full vs Subset",
+        "comparison_name_safe": "Full_vs_Subset",
+        "annotation": annotation,
+        "reference_analysis": analysis_names[0],
+        "analysis_names": analysis_names,
+        "analysis_dirs": [str(p) for p in src_dirs],
+        "outdir": str(comp_dir),
+    }
+    (comp_dir / "comparison_manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+
+    # Collate summary, DE long, and GSEA long
+    sum_frames, de_frames, gsea_frames = [], [], []
+    for name, sdir in zip(analysis_names, src_dirs):
+        sdf = pd.read_csv(sdir / f"{annotation}_DE_GSEA_summary.csv")
+        sdf["analysis"] = name
+        sum_frames.append(sdf)
+
+        for p in sorted((sdir / "DE" / annotation).glob("*_all_genes.csv")):
+            ct_safe = p.name[: -len("_all_genes.csv")]
+            df = pd.read_csv(p)
+            df.insert(0, "cell_type", ct_safe)
+            df.insert(0, "analysis", name)
+            de_frames.append(df[["analysis", "cell_type", "gene", "baseMean", "log2FoldChange", "lfcSE", "stat", "pval", "FDR"]])
+
+        for p in sorted((sdir / "GSEA" / annotation).glob("*/*/all_pathways.csv")):
+            ct_safe, gs, _ = p.relative_to(sdir / "GSEA" / annotation).parts
+            gdf = pd.read_csv(p)
+            gdf.insert(0, "gene_set", gs)
+            gdf.insert(0, "cell_type", ct_safe)
+            gdf.insert(0, "analysis", name)
+            gsea_frames.append(gdf)
+
+    pd.concat(sum_frames, ignore_index=True).to_csv(
+        comp_dir / "analysis_summary_long.csv", index=False
+    )
+    pd.concat(de_frames, ignore_index=True).to_csv(
+        comp_dir / "DE" / "all_DE_long.csv", index=False
+    )
+    pd.concat(gsea_frames, ignore_index=True).to_csv(
+        comp_dir / "GSEA" / "all_GSEA_long.csv", index=False
+    )
+
+    # Pairwise concordance CSVs
+    a, b = analysis_names[0], analysis_names[1]
+    pd.DataFrame(
+        [
+            {"cell_type": "CD4_T_Memory", "analysis_a": a, "analysis_b": b, "n_common": 5, "pearson": 0.94, "spearman": 0.90, "fraction_sig_same_direction": 1.0, "fraction_effect_same_direction": 1.0},
+            {"cell_type": "Microglia", "analysis_a": a, "analysis_b": b, "n_common": 5, "pearson": 0.88, "spearman": 0.85, "fraction_sig_same_direction": 0.75, "fraction_effect_same_direction": 0.80},
+        ]
+    ).to_csv(comp_dir / "DE" / "pairwise_log2FC_concordance.csv", index=False)
+    pd.DataFrame(
+        [
+            {"cell_type": "CD4_T_Memory", "analysis_a": a, "analysis_b": b, "n_common": 5, "pearson": 0.96, "spearman": 0.95},
+            {"cell_type": "Microglia", "analysis_a": a, "analysis_b": b, "n_common": 5, "pearson": 0.91, "spearman": 0.89},
+        ]
+    ).to_csv(comp_dir / "DE" / "pairwise_stat_concordance.csv", index=False)
+    pd.DataFrame(
+        [
+            {"cell_type": "CD4_T_Memory", "gene_set": "MSigDB_Hallmark_2020", "analysis_a": a, "analysis_b": b, "n_common": 3, "pearson": 0.98, "spearman": 1.0, "fraction_pathways_same_direction": 1.0},
+        ]
+    ).to_csv(comp_dir / "GSEA" / "pairwise_NES_concordance.csv", index=False)
+
+    return comp_dir
+
+
+def test_single_analysis_end_to_end():
+    """Verify full HTML generation from a single DGE_v3.py directory."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dge_dir = make_synthetic_dge_dir(tmp, analysis_name="run_primary")
+        out_html = Path(tmp) / "single_report.html"
+
+        dge_comp.main(["--dge_dir", str(dge_dir), "--output", str(out_html)])
+        assert out_html.is_file(), "Output HTML was not created"
+
+        text = out_html.read_text(encoding="utf-8")
+        # Ensure zero external CDN references
+        assert "cdn.jsdelivr" not in text and "unpkg.com" not in text and "cdnjs." not in text
+        # Ensure malicious </script> inside gene name was escaped cleanly
+        assert "BAD</script>GENE" not in text
+        assert "BAD\\u003c/script\\u003eGENE" in text
+
+        payload = extract_embedded_json(text)
+        meta = payload["meta"]
+        assert meta["mode"] == "single"
+        assert meta["annotation"] == "cell_type_coarse"
+        assert meta["has_global_de_fdr"] is True
+        assert meta["has_global_gsea_fdr"] is True
+        assert meta["has_shrunk_lfc"] is True
+        assert meta["has_inspection"] is True
+        assert meta["has_comparison"] is False
+        assert meta["cell_type_labels"]["CD4_T_Memory"] == "CD4+ T / Memory"
+
+        # Verify Inf was converted to None (JSON null) cleanly
+        de_tbl = payload["de"]["run_primary"]["CD4_T_Memory"]
+        lfc_idx = de_tbl["columns"].index("log2FoldChange")
+        gene_idx = de_tbl["columns"].index("gene")
+        bad_row = [r for r in de_tbl["rows"] if r[gene_idx] == "BAD</script>GENE"][0]
+        assert bad_row[lfc_idx] is None
+
+        # Verify base64 PNGs embedded in inspection
+        insp = payload["inspection"]["run_primary"]["CD4_T_Memory"]
+        assert insp["images"]["dispersion"].startswith("data:image/png;base64,")
+        assert insp["images"]["cooks"].startswith("data:image/png;base64,")
+        assert insp["pca"]["pc1_var"] == 41.2
+    print("PASS: test_single_analysis_end_to_end")
+
+
+def test_comparison_mode_and_source_enrichment():
+    """Verify comparison mode auto-discovers diagnostics and handles relocated dirs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d1 = make_synthetic_dge_dir(tmp, analysis_name="full_cohort", shift=0.0)
+        d2 = make_synthetic_dge_dir(tmp, analysis_name="subset_a", shift=-0.6)
+        comp_dir = make_synthetic_comparison_dir(tmp, [d1, d2], ["full_cohort", "subset_a"])
+        out_html = Path(tmp) / "comp_report.html"
+
+        dge_comp.main(["--comparison_dir", str(comp_dir), "--output", str(out_html)])
+        payload = extract_embedded_json(out_html.read_text(encoding="utf-8"))
+
+        meta = payload["meta"]
+        assert meta["mode"] == "comparison"
+        assert meta["has_comparison"] is True
+        assert meta["analyses"] == ["full_cohort", "subset_a"]
+        assert meta["reference_analysis"] == "full_cohort"
+        # Auto-discovered from comparison_manifest.json analysis_dirs
+        assert meta["has_inspection"] is True
+        assert meta["has_global_de_fdr"] is True
+        assert meta["has_shrunk_lfc"] is True
+        assert len(payload["comparison"]["pairwise_lfc"]["rows"]) == 2
+        assert "full_cohort" in payload["inspection"]
+        assert "subset_a" in payload["inspection"]
+
+        # Now simulate relocated comparison_dir whose manifest paths do not exist
+        manifest_path = comp_dir / "comparison_manifest.json"
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        m["analysis_dirs"] = ["/nonexistent/path/a", "/nonexistent/path/b"]
+        manifest_path.write_text(json.dumps(m), encoding="utf-8")
+
+        out_relocated = Path(tmp) / "comp_relocated.html"
+        dge_comp.main(["--comparison_dir", str(comp_dir), "--output", str(out_relocated)])
+        p_rel = extract_embedded_json(out_relocated.read_text(encoding="utf-8"))
+        assert p_rel["meta"]["has_comparison"] is True
+        assert p_rel["meta"]["has_inspection"] is False  # gracefully skipped
+
+        # Now re-attach source dirs explicitly via --dge_dirs and --dge_names
+        out_reattached = Path(tmp) / "comp_reattached.html"
+        dge_comp.main(
+            [
+                "--comparison_dir", str(comp_dir),
+                "--dge_dirs", str(d1), str(d2),
+                "--dge_names", "full_cohort", "subset_a",
+                "--output", str(out_reattached),
+            ]
+        )
+        p_att = extract_embedded_json(out_reattached.read_text(encoding="utf-8"))
+        assert p_att["meta"]["has_inspection"] is True
+        assert p_att["meta"]["has_global_de_fdr"] is True
+    print("PASS: test_comparison_mode_and_source_enrichment")
+
+
+def test_capping_and_no_embed_pngs():
+    """Verify --max_genes_per_celltype, --max_pathways_per_set, and --no-embed_pngs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dge_dir = make_synthetic_dge_dir(tmp, analysis_name="capped_run")
+        out_html = Path(tmp) / "capped.html"
+
+        dge_comp.main(
+            [
+                "--dge_dir", str(dge_dir),
+                "--max_genes_per_celltype", "3",
+                "--max_pathways_per_set", "2",
+                "--no-embed_pngs",
+                "--output", str(out_html),
+            ]
+        )
+        payload = extract_embedded_json(out_html.read_text(encoding="utf-8"))
+        de_rows = payload["de"]["capped_run"]["CD4_T_Memory"]["rows"]
+        assert len(de_rows) == 3
+        # Top 3 by smallest pval should be APOE (0.0), TREM2 (1.2e-7), RPL13 (2.5e-6)
+        gene_idx = payload["de"]["capped_run"]["CD4_T_Memory"]["columns"].index("gene")
+        retained_genes = {r[gene_idx] for r in de_rows}
+        assert retained_genes == {"APOE", "TREM2", "RPL13"}
+
+        gsea_rows = payload["gsea"]["capped_run"]["CD4_T_Memory"]["MSigDB_Hallmark_2020"]["rows"]
+        assert len(gsea_rows) == 2
+        assert len(payload["meta"]["truncation_notes"]) > 0
+        # No images when --no-embed_pngs is passed
+        assert "images" not in payload["inspection"]["capped_run"]["CD4_T_Memory"]
+    print("PASS: test_capping_and_no_embed_pngs")
+
+
+def test_docstrings_and_cli_help_coverage():
+    """Ensure every function has a docstring and every CLI arg has a clear help string."""
+    src = (SCRIPTS_DIR / "DGE_comprehensive.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    assert ast.get_docstring(tree), "Module docstring missing"
+
+    missing_docs = [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and not ast.get_docstring(node)
+    ]
+    assert not missing_docs, f"Functions missing docstrings: {missing_docs}"
+
+    missing_help = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+        ):
+            kw = {k.arg: k.value for k in node.keywords}
+            if "help" not in kw:
+                missing_help.append(ast.unparse(node))
+    assert not missing_help, f"CLI arguments missing help=: {missing_help}"
+    print("PASS: test_docstrings_and_cli_help_coverage")
+
+
+if __name__ == "__main__":
+    test_single_analysis_end_to_end()
+    test_comparison_mode_and_source_enrichment()
+    test_capping_and_no_embed_pngs()
+    test_docstrings_and_cli_help_coverage()
+    print("\nAll DGE_comprehensive tests passed.")
