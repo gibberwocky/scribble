@@ -370,7 +370,11 @@ def test_comparison_mode_and_source_enrichment():
         out_html = Path(tmp) / "comp_report.html"
 
         dge_comp.main(["--comparison_dir", str(comp_dir), "--output", str(out_html)])
-        payload = extract_embedded_json(out_html.read_text(encoding="utf-8"))
+        comp_html_text = out_html.read_text(encoding="utf-8")
+        assert "DIRECTIONAL_DISCORDANCE" in comp_html_text
+        assert "MAGNITUDE_SHIFT" in comp_html_text
+        assert "MEANINGFUL_DISCORDANCE" not in comp_html_text
+        payload = extract_embedded_json(comp_html_text)
 
         meta = payload["meta"]
         assert meta["mode"] == "comparison"

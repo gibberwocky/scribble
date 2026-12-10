@@ -333,9 +333,10 @@ def parse_args(argv=None):
         type=float,
         default=0.5,
         help=(
-            "Initial minimum absolute log2FC difference (|secondary - ref|) "
-            "required to classify a gene as MEANINGFUL_DISCORDANCE in the "
-            "Cross-Analysis Comparison tab."
+            "Initial minimum absolute effect-size difference (|secondary - ref| "
+            "for log2FC or NES) used to flag DIRECTIONAL_DISCORDANCE (opposite "
+            "sign) or MAGNITUDE_SHIFT (same sign) in the Cross-Analysis "
+            "Comparison tab."
         ),
     )
     parser.add_argument(
@@ -2820,7 +2821,7 @@ def build_html_body(meta):
             <input type="number" id="cmp-min-eff" step="0.1" min="0" max="20">
           </div>
           <div class="field">
-            <label for="cmp-min-delta">Min |&Delta;| for Discordance</label>
+            <label for="cmp-min-delta">Min |&Delta;| (Shift / Discordance)</label>
             <input type="number" id="cmp-min-delta" step="0.1" min="0" max="20">
           </div>
           <div class="field">
@@ -2831,8 +2832,9 @@ def build_html_body(meta):
             <label for="cmp-category">Concordance Category</label>
             <select id="cmp-category">
               <option value="ALL">All Categories</option>
-              <option value="REFERENCE_HIT_CONCORDANT">REFERENCE_HIT_CONCORDANT</option>
-              <option value="MEANINGFUL_DISCORDANCE">MEANINGFUL_DISCORDANCE</option>
+              <option value="REFERENCE_HIT_CONCORDANT">REFERENCE_HIT_CONCORDANT (same dir, stable)</option>
+              <option value="MAGNITUDE_SHIFT">MAGNITUDE_SHIFT (same dir, |&Delta;| &ge; cutoff)</option>
+              <option value="DIRECTIONAL_DISCORDANCE">DIRECTIONAL_DISCORDANCE (opposite dir)</option>
               <option value="SUPPORTED_SUBSET_HIT">SUPPORTED_SUBSET_HIT</option>
               <option value="POTENTIAL_SUBSET_SPECIFIC">POTENTIAL_SUBSET_SPECIFIC</option>
               <option value="OTHER">OTHER</option>
@@ -2855,10 +2857,11 @@ def build_html_body(meta):
         <details class="guide-box">
           <summary>Filter &amp; Concordance Category Guide</summary>
           <ul>
-            <li><strong>REFERENCE_HIT_CONCORDANT (Teal):</strong> Significant in the X-axis (Reference) analysis at <code>Reference Hit FDR</code>, supported by at least <code>Min Supporting Analyses</code> at <code>Concordance FDR</code>, directionally consistent across all tested analyses, and without large magnitude divergence.</li>
-            <li><strong>MEANINGFUL_DISCORDANCE (Vermilion):</strong> Significant in at least one analysis with either opposite signs across analyses or an absolute shift <code>|Y &minus; X| ≥ Min |&Delta;|</code> alongside <code>|effect| ≥ Min |log2FC|</code>. Evaluated <em>before</em> concordant status so genuine reversals or large magnitude shifts are never hidden.</li>
-            <li><strong>SUPPORTED_SUBSET_HIT (Blue):</strong> Not significant in the Reference at strict <code>Reference Hit FDR</code>, but passes <code>Concordance FDR</code> in ≥ <code>Min Supporting Analyses</code> with consistent direction.</li>
-            <li><strong>POTENTIAL_SUBSET_SPECIFIC (Amber):</strong> Passes <code>Concordance FDR</code> and <code>Min |effect|</code> in a non-reference analysis without reaching reference significance or multi-run support (often a cohort-specific or lower-power candidate).</li>
+            <li><strong>REFERENCE_HIT_CONCORDANT (Teal):</strong> Significant in the X-axis (Reference) analysis at <code>Reference Hit FDR</code>, supported by at least <code>Min Supporting Analyses</code> at <code>Concordance FDR</code>, directionally consistent across all tested analyses, and with <code>|Y &minus; X| &lt; Min |&Delta;|</code>.</li>
+            <li><strong>MAGNITUDE_SHIFT (Purple):</strong> Significant in at least one analysis with the <em>same direction</em> across all tested analyses (e.g., positive in both datasets), <code>|effect| &ge; Min |effect|</code>, and a large amplitude difference <code>|Y &minus; X| &ge; Min |&Delta;|</code>. Both datasets agree biologically on sign, but effect strength differs substantially.</li>
+            <li><strong>DIRECTIONAL_DISCORDANCE (Vermilion):</strong> Significant in at least one analysis with <em>opposite signs</em> across analyses (<code>MIXED_DIRECTION</code>), <code>|effect| &ge; Min |effect|</code>, and <code>|Y &minus; X| &ge; Min |&Delta;|</code>. Indicates a genuine biological sign reversal between datasets.</li>
+            <li><strong>SUPPORTED_SUBSET_HIT (Blue):</strong> Not significant in the Reference at strict <code>Reference Hit FDR</code>, but passes <code>Concordance FDR</code> in &ge; <code>Min Supporting Analyses</code> with consistent direction and <code>|Y &minus; X| &lt; Min |&Delta;|</code>.</li>
+            <li><strong>POTENTIAL_SUBSET_SPECIFIC (Amber):</strong> Not significant in the Reference at strict <code>Reference Hit FDR</code>, passes <code>Concordance FDR</code> and <code>Min |effect|</code> in a non-reference analysis without multi-run support (and without exceeding <code>Min |&Delta;|</code>).</li>
             <li><strong>Scatter Metric:</strong> Comparing <code>stat</code> is less sensitive to noisy low-count fold changes than raw MLE <code>log2FoldChange</code>.</li>
           </ul>
         </details>
@@ -2877,15 +2880,16 @@ def build_html_body(meta):
           <div class="plot-wrap">
             <canvas id="cmp-scatter-canvas" class="plot-canvas"></canvas>
             <div class="legend-bar">
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>REFERENCE_HIT_CONCORDANT</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--up);"></span>MEANINGFUL_DISCORDANCE</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--ok);"></span>REFERENCE_HIT_CONCORDANT (same dir, stable)</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--purple);"></span>MAGNITUDE_SHIFT (same dir, |&Delta;| &ge; cutoff)</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--up);"></span>DIRECTIONAL_DISCORDANCE (opposite dir, |&Delta;| &ge; cutoff)</span>
               <span class="legend-item"><span class="legend-swatch" style="background:var(--down);"></span>SUPPORTED_SUBSET_HIT</span>
               <span class="legend-item"><span class="legend-swatch" style="background:var(--gold);"></span>POTENTIAL_SUBSET_SPECIFIC</span>
               <span class="legend-item"><span class="legend-swatch" style="background:var(--slate);"></span>OTHER</span>
             </div>
           </div>
           <div class="interp-box">
-            <strong>Interpretation:</strong> Points clustering tightly along the dashed diagonal <code>y = x</code> line indicate reproducible effect sizes between the two analyses. Points in the top-right and bottom-left quadrants agree in biological direction; points in the top-left and bottom-right quadrants flip sign. Use the <code>Reference Hit FDR</code>, <code>Concordance FDR</code>, and <code>Min |&Delta;|</code> inputs above to re-classify genes live.
+            <strong>Interpretation:</strong> Points clustering tightly along the dashed diagonal <code>y = x</code> line (teal) agree in both direction and magnitude. Points in the top-right or bottom-left quadrants that pull away from <code>y = x</code> by at least <code>Min |&Delta;|</code> are highlighted in <strong>purple (<code>MAGNITUDE_SHIFT</code>)</strong>: both datasets agree on sign, but one shows a notably stronger fold change or NES. Points in the top-left or bottom-right quadrants are highlighted in <strong>vermilion (<code>DIRECTIONAL_DISCORDANCE</code>)</strong>: genuine sign reversals across datasets. Adjust <code>Reference Hit FDR</code>, <code>Concordance FDR</code>, and <code>Min |&Delta;|</code> above to re-classify live.
           </div>
         </div>
 
@@ -3500,7 +3504,8 @@ def build_javascript():
 
   function categoryBadgeHtml(cat) {
     if (cat === "REFERENCE_HIT_CONCORDANT") return `<span class="status-pill pill-ok">REFERENCE_HIT_CONCORDANT</span>`;
-    if (cat === "MEANINGFUL_DISCORDANCE") return `<span class="status-pill pill-up">MEANINGFUL_DISCORDANCE</span>`;
+    if (cat === "MAGNITUDE_SHIFT") return `<span class="status-pill pill-purple">MAGNITUDE_SHIFT</span>`;
+    if (cat === "DIRECTIONAL_DISCORDANCE") return `<span class="status-pill pill-up">DIRECTIONAL_DISCORDANCE</span>`;
     if (cat === "SUPPORTED_SUBSET_HIT") return `<span class="status-pill pill-down">SUPPORTED_SUBSET_HIT</span>`;
     if (cat === "POTENTIAL_SUBSET_SPECIFIC") return `<span class="status-pill pill-check">POTENTIAL_SUBSET_SPECIFIC</span>`;
     return `<span class="status-pill pill-neutral">OTHER</span>`;
@@ -4914,14 +4919,25 @@ def build_javascript():
       row.direction_class = classifyDirectionList(effVals);
       const allSameDir = row.direction_class === "CONSISTENT_POSITIVE" || row.direction_class === "CONSISTENT_NEGATIVE";
 
-      // Audited classification precedence (MEANINGFUL_DISCORDANCE evaluated before CONCORDANT)
-      const isDiscordant =
+      // Split true opposite-sign reversals (DIRECTIONAL_DISCORDANCE) from
+      // same-direction amplitude changes (MAGNITUDE_SHIFT), evaluating both
+      // before concordant categories so large shifts are never silently masked.
+      const isDirectionalDiscordance =
         (anySig || refHit) &&
-        ((row.direction_class === "MIXED_DIRECTION" && maxAbsEff >= cfg.minEff) ||
-         (maxAbsDelta >= cfg.minDelta && maxAbsEff >= cfg.minEff));
+        row.direction_class === "MIXED_DIRECTION" &&
+        maxAbsEff >= cfg.minEff &&
+        maxAbsDelta >= cfg.minDelta;
 
-      if (isDiscordant) {
-        row.category = "MEANINGFUL_DISCORDANCE";
+      const isMagnitudeShift =
+        (anySig || refHit) &&
+        allSameDir &&
+        maxAbsEff >= cfg.minEff &&
+        maxAbsDelta >= cfg.minDelta;
+
+      if (isDirectionalDiscordance) {
+        row.category = "DIRECTIONAL_DISCORDANCE";
+      } else if (isMagnitudeShift) {
+        row.category = "MAGNITUDE_SHIFT";
       } else if (refHit && row.n_sig_conc >= cfg.minSupp && allSameDir) {
         row.category = "REFERENCE_HIT_CONCORDANT";
       } else if (!refHit && row.n_sig_conc >= cfg.minSupp && allSameDir) {
@@ -5006,14 +5022,15 @@ def build_javascript():
 
     const catColor = {
       REFERENCE_HIT_CONCORDANT: COLORS.ok,
-      MEANINGFUL_DISCORDANCE: COLORS.up,
+      MAGNITUDE_SHIFT: COLORS.purple,
+      DIRECTIONAL_DISCORDANCE: COLORS.up,
       SUPPORTED_SUBSET_HIT: COLORS.down,
       POTENTIAL_SUBSET_SPECIFIC: COLORS.gold,
       OTHER: COLORS.slate
     };
     const catZ = {
       OTHER: 0, POTENTIAL_SUBSET_SPECIFIC: 1, SUPPORTED_SUBSET_HIT: 2,
-      REFERENCE_HIT_CONCORDANT: 3, MEANINGFUL_DISCORDANCE: 4
+      REFERENCE_HIT_CONCORDANT: 3, MAGNITUDE_SHIFT: 4, DIRECTIONAL_DISCORDANCE: 5
     };
 
     const pts = [];
