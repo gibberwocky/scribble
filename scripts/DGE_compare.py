@@ -26,12 +26,22 @@ For each directory listed in `--analysis_dirs`:
 - `<analysis_dir>/GSEA/<annotation>/<cell_type>/<gene_set>/all_pathways.csv`
     Required columns: `Term`, `NES`, `FDR q-val` (optional: `ES`, `NOM p-val`,
     `FWER p-val`, `Tag %`, `Gene %`, `Lead_genes`).
+- `<analysis_dir>/<input_stem>_<annotation_safe>_counts.csv` (optional)
+    Cell counts per annotation label x sample after initial sample/contrast
+    filtering; discovered automatically via `<annotation_safe>_run_manifest.json`
+    (or filename glob) and copied into `<outdir>/cell_counts/`.
+- `<analysis_dir>/<annotation_safe>_sample_design.csv` (optional)
+    Sample-level metadata table copied alongside cell counts into
+    `<outdir>/cell_counts/` for downstream reporting.
 
 Outputs (written under `<outdir>/`)
 -----------------------------------
-  comparison_manifest.json                     Provenance manifest (comparison name, analyses, directories, annotation)
+  comparison_manifest.json                     Provenance manifest (comparison name, analyses, directories, annotation, copied counts paths)
   analysis_summary_long.csv                    Stacked per-analysis DE/GSEA/QC summary rows (when summaries exist)
   analysis_summary_wide.csv                    Per-cell-type side-by-side summary keyed by `cell_type_safe`
+  cell_counts/
+      <analysis_safe>_counts.csv               Copied cell-type x sample cell count matrix for each analysis (when present)
+      <analysis_safe>_sample_design.csv        Copied sample-level design table for each analysis (when present)
   DE/
       all_DE_long.csv                          Concatenated long-format DE results across all analyses and cell types
       pairwise_log2FC_concordance.csv          Pairwise Pearson/Spearman log2FC correlation and direction agreement
@@ -50,6 +60,7 @@ and never modifies any upstream DE or GSEA results.
 import argparse
 import json
 import re
+import shutil
 from itertools import combinations
 from pathlib import Path
 
@@ -365,6 +376,165 @@ def make_summary_wide(summary_long, analyses):
                 row[f"{analysis}_{col}"] = rec.get(col, np.nan)
         parts.append(row)
     return pd.DataFrame(parts)
+
+
+# ---------------------------------------------------------------------------
+# Cell-count matrix & sample-design discovery and copying
+# ---------------------------------------------------------------------------
+
+def load_source_run_manifest(analysis_dir, annotation):
+    """
+    Read `<annotation_safe>_run_manifest.json` (or legacy `run_manifest.json`)
+    from a `DGE_v3.py` directory if available, returning `{}` otherwise.
+
+    Why:
+        The manifest records the exact `input_file` path used by `DGE_v3.py`,
+        allowing deterministic resolution of `<input_stem>_<annotation_safe>_counts.csv`
+        even if multiple `.h5ad` inputs were written into the same directory.
+    """
+    root = Path(analysis_dir)
+    ann_safe = safe_filename(annotation)
+    for candidate in (
+        root / f"{ann_safe}_run_manifest.json",
+        root / f"{annotation}_run_manifest.json",
+        root / "run_manifest.json",
+    ):
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
+def find_cell_counts_file(analysis_dir, annotation, manifest=None):
+    """
+    Locate `<input_stem>_<annotation_safe>_counts.csv` inside a `DGE_v3.py`
+    output directory without requiring the user to supply the input `.h5ad` stem.
+
+    Why:
+        `DGE_v3.py` prefixes the post-filtering cell-type x sample count table
+        with `Path(args.input_file).stem`. Resolving that stem from
+        `run_manifest.json` first and falling back to top-level
+        `*_<annotation_safe>_counts.csv` globbing lets `DGE_compare.py` archive
+        per-analysis cell counts automatically while ignoring gene-level
+        pseudobulk count matrices stored under `pseudobulk/<annotation>/`.
+    """
+    root = Path(analysis_dir)
+    ann_safe = safe_filename(annotation)
+    if manifest is None:
+        manifest = load_source_run_manifest(root, annotation)
+
+    # 1. Exact resolution via manifest["input_file"] stem when available
+    input_file = manifest.get("input_file") if isinstance(manifest, dict) else None
+    if input_file:
+        stem = Path(str(input_file)).stem
+        for suffix_ann in (ann_safe, annotation):
+            exact = root / f"{stem}_{suffix_ann}_counts.csv"
+            if exact.is_file():
+                return exact
+
+    # 2. Top-level glob matching *_<annotation_safe>_counts.csv (or raw annotation)
+    seen = set()
+    matches = []
+    for pattern in (f"*_{ann_safe}_counts.csv", f"*_{annotation}_counts.csv"):
+        for p in sorted(root.glob(pattern)):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                matches.append(p)
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        # Pick most recently modified file and warn when multiple stems share one folder
+        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        print(
+            f"WARNING: multiple cell counts files found in {root} for annotation "
+            f"'{annotation}'; using most recent: {matches[0].name}"
+        )
+        return matches[0]
+    return None
+
+
+def find_sample_design_file(analysis_dir, annotation):
+    """
+    Locate `<annotation_safe>_sample_design.csv` (or legacy `sample_design.csv`)
+    in a `DGE_v3.py` directory if present.
+
+    Why:
+        Copying sample-level metadata alongside the cell-count matrix preserves
+        contrast-group and donor annotations when `<outdir>` is moved offline.
+    """
+    root = Path(analysis_dir)
+    ann_safe = safe_filename(annotation)
+    for candidate in (
+        root / f"{ann_safe}_sample_design.csv",
+        root / f"{annotation}_sample_design.csv",
+        root / "sample_design.csv",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def copy_cell_counts_and_designs(analysis_dirs, analysis_names, annotation, outdir):
+    """
+    Discover and copy per-analysis `<input_stem>_<annotation_safe>_counts.csv`
+    and `<annotation_safe>_sample_design.csv` files into `<outdir>/cell_counts/`.
+
+    Why:
+        Archiving lightweight cell-count and sample-design CSVs directly inside
+        `<outdir>/cell_counts/` makes the comparison directory self-contained so
+        `DGE_comprehensive.py` can render the Cell Counts tab even when the
+        original `DGE_v3.py` output directories are no longer mounted.
+    """
+    out_root = Path(outdir)
+    counts_dir = out_root / "cell_counts"
+    copied_counts = {}
+    copied_designs = {}
+    min_cells_by_analysis = {}
+
+    # Guard against two distinct analysis names collapsing to the same safe slug
+    used_slugs = {}
+    for analysis_dir, analysis in zip(analysis_dirs, analysis_names):
+        slug = safe_filename(analysis)
+        if slug in used_slugs and used_slugs[slug] != analysis:
+            raise ValueError(
+                f"Analysis names '{used_slugs[slug]}' and '{analysis}' collide "
+                f"after filename sanitization ('{slug}')."
+            )
+        used_slugs[slug] = analysis
+
+        manifest = load_source_run_manifest(analysis_dir, annotation)
+        if isinstance(manifest, dict) and manifest.get("min_cells_per_sample") is not None:
+            try:
+                min_cells_by_analysis[analysis] = int(manifest["min_cells_per_sample"])
+            except (TypeError, ValueError):
+                pass
+
+        src_counts = find_cell_counts_file(analysis_dir, annotation, manifest=manifest)
+        if src_counts is not None:
+            counts_dir.mkdir(parents=True, exist_ok=True)
+            dst_counts = counts_dir / f"{slug}_counts.csv"
+            if src_counts.resolve() != dst_counts.resolve():
+                shutil.copy2(src_counts, dst_counts)
+            copied_counts[analysis] = str(dst_counts.relative_to(out_root))
+
+        src_design = find_sample_design_file(analysis_dir, annotation)
+        if src_design is not None:
+            counts_dir.mkdir(parents=True, exist_ok=True)
+            dst_design = counts_dir / f"{slug}_sample_design.csv"
+            if src_design.resolve() != dst_design.resolve():
+                shutil.copy2(src_design, dst_design)
+            copied_designs[analysis] = str(dst_design.relative_to(out_root))
+
+    return {
+        "cell_counts_files": copied_counts,
+        "sample_design_files": copied_designs,
+        "min_cells_per_sample": min_cells_by_analysis,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1007,6 +1177,15 @@ def main():
     for p in [outdir, de_out, de_by_cell, gsea_out, gsea_by_cell]:
         p.mkdir(parents=True, exist_ok=True)
 
+    # Copy post-filtering cell-type x sample count tables (and sample designs)
+    # into <outdir>/cell_counts/ so downstream reports require no extra paths.
+    copied_count_artifacts = copy_cell_counts_and_designs(
+        analysis_dirs,
+        analyses,
+        args.annotation,
+        outdir,
+    )
+
     comparison_manifest = {
         "comparison_name": args.comparison_name,
         "comparison_name_safe": comparison_name,
@@ -1015,6 +1194,7 @@ def main():
         "analysis_names": args.analysis_names,
         "analysis_dirs": args.analysis_dirs,
         "outdir": str(args.outdir),
+        **copied_count_artifacts,
     }
 
     with open(outdir / "comparison_manifest.json", "w") as handle:

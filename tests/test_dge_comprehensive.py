@@ -19,8 +19,10 @@ import base64
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -29,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import DGE_compare as dge_compare  # noqa: E402
 import DGE_comprehensive as dge_comp  # noqa: E402
 
 
@@ -61,19 +64,43 @@ def make_synthetic_dge_dir(
     root.mkdir(parents=True, exist_ok=True)
     ann_safe = dge_comp.safe_filename(annotation)
 
-    # 1. Run manifest
+    # 1. Run manifest + sample design + post-filtering cell counts matrix
     manifest = {
         "analysis_name": analysis_name,
+        "input_file": f"/data/projects/study_{analysis_name}.h5ad",
         "annotation": annotation,
         "method": "pydeseq2",
         "formula": "~ donor + treatment",
         "contrast_variable": "treatment",
         "contrast_test": "Drug",
         "contrast_reference": "Vehicle",
+        "min_cells_per_sample": 20,
+        "min_samples_per_group": 2,
     }
     (root / f"{ann_safe}_run_manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
+
+    samples = ["S1_Veh", "S2_Veh", "S3_Veh", "S4_Drug", "S5_Drug", "S6_Drug"]
+    pd.DataFrame(
+        {
+            "sample": samples,
+            "donor": ["D1", "D2", "D3", "D1", "D2", "D3"],
+            "treatment": ["Vehicle", "Vehicle", "Vehicle", "Drug", "Drug", "Drug"],
+        }
+    ).to_csv(root / f"{ann_safe}_sample_design.csv", index=False)
+
+    # Includes a 3rd sparse population ("Rare B cells") below min_cells_per_sample=20
+    counts_df = pd.DataFrame(
+        [
+            [120, 140, 110, 130, 150, 125],
+            [85, 92, 18, 110, 95, 88],
+            [4, 2, 0, 5, 3, 1],
+        ],
+        index=pd.Index(["CD4+ T / Memory", "Microglia", "Rare B cells"], name=annotation),
+        columns=samples,
+    )
+    counts_df.to_csv(root / f"study_{analysis_name}_{ann_safe}_counts.csv")
 
     # 2. Summary CSV with a special-character cell type name
     cell_specs = [
@@ -342,9 +369,19 @@ def test_single_analysis_end_to_end():
         assert meta["has_global_de_fdr"] is True
         assert meta["has_global_gsea_fdr"] is True
         assert meta["has_shrunk_lfc"] is True
+        assert meta["has_cell_counts"] is True
         assert meta["has_inspection"] is True
         assert meta["has_comparison"] is False
         assert meta["cell_type_labels"]["CD4_T_Memory"] == "CD4+ T / Memory"
+
+        # Verify auto-discovered post-filtering cell counts matrix (including rare skipped CT)
+        cc = payload["cell_counts"]["run_primary"]
+        assert cc["source_file"] == "study_run_primary_cell_type_coarse_counts.csv"
+        assert cc["cell_types"] == ["CD4+ T / Memory", "Microglia", "Rare B cells"]
+        assert len(cc["samples"]) == 6
+        assert cc["min_cells_default"] == 20
+        assert cc["contrast_variable"] == "treatment"
+        assert len(cc["sample_design"]["rows"]) == 6
 
         # Verify Inf was converted to None (JSON null) cleanly
         de_tbl = payload["de"]["run_primary"]["CD4_T_Memory"]
@@ -448,36 +485,86 @@ def test_capping_and_no_embed_pngs():
     print("PASS: test_capping_and_no_embed_pngs")
 
 
+def test_dge_compare_copies_cell_counts_and_renders_offline():
+    """Verify DGE_compare.py copies counts CSVs so DGE_comprehensive.py works after source deletion."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d1 = make_synthetic_dge_dir(tmp, analysis_name="full_cohort", shift=0.0)
+        d2 = make_synthetic_dge_dir(tmp, analysis_name="subset_a", shift=-0.4)
+        comp_out = Path(tmp) / "real_compare_out"
+
+        argv = [
+            "DGE_compare.py",
+            "--analysis_dirs", str(d1), str(d2),
+            "--analysis_names", "full_cohort", "subset_a",
+            "--annotation", "cell_type_coarse",
+            "--reference_analysis", "full_cohort",
+            "--comparison_name", "Cohort Compare",
+            "--outdir", str(comp_out),
+        ]
+        with patch.object(sys, "argv", argv):
+            dge_compare.main()
+
+        # Verify DGE_compare.py copied counts and sample_design files into <outdir>/cell_counts/
+        assert (comp_out / "cell_counts" / "full_cohort_counts.csv").is_file()
+        assert (comp_out / "cell_counts" / "subset_a_counts.csv").is_file()
+        assert (comp_out / "cell_counts" / "full_cohort_sample_design.csv").is_file()
+        comp_manifest = json.loads((comp_out / "comparison_manifest.json").read_text(encoding="utf-8"))
+        assert comp_manifest["cell_counts_files"]["full_cohort"] == "cell_counts/full_cohort_counts.csv"
+
+        # Delete source DGE_v3.py directories completely to simulate offline/relocated comparison folder
+        shutil.rmtree(d1)
+        shutil.rmtree(d2)
+
+        out_html = Path(tmp) / "offline_compare_report.html"
+        dge_comp.main(["--comparison_dir", str(comp_out), "--output", str(out_html)])
+        html_text = out_html.read_text(encoding="utf-8")
+        assert 'data-tab="counts"' in html_text
+
+        payload = extract_embedded_json(html_text)
+        assert payload["meta"]["has_cell_counts"] is True
+        assert set(payload["cell_counts"].keys()) == {"full_cohort", "subset_a"}
+        assert payload["cell_counts"]["subset_a"]["cell_types"] == [
+            "CD4+ T / Memory",
+            "Microglia",
+            "Rare B cells",
+        ]
+        assert payload["cell_counts"]["subset_a"]["min_cells_default"] == 20
+        assert len(payload["cell_counts"]["subset_a"]["sample_design"]["rows"]) == 6
+    print("PASS: test_dge_compare_copies_cell_counts_and_renders_offline")
+
+
 def test_docstrings_and_cli_help_coverage():
     """Ensure every function has a docstring and every CLI arg has a clear help string."""
-    src = (SCRIPTS_DIR / "DGE_comprehensive.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    assert ast.get_docstring(tree), "Module docstring missing"
+    for script_name in ("DGE_comprehensive.py", "DGE_compare.py"):
+        src = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        assert ast.get_docstring(tree), f"{script_name}: Module docstring missing"
 
-    missing_docs = [
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and not ast.get_docstring(node)
-    ]
-    assert not missing_docs, f"Functions missing docstrings: {missing_docs}"
+        missing_docs = [
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and not ast.get_docstring(node)
+        ]
+        assert not missing_docs, f"{script_name}: Functions missing docstrings: {missing_docs}"
 
-    missing_help = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "add_argument"
-        ):
-            kw = {k.arg: k.value for k in node.keywords}
-            if "help" not in kw:
-                missing_help.append(ast.unparse(node))
-    assert not missing_help, f"CLI arguments missing help=: {missing_help}"
+        missing_help = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+            ):
+                kw = {k.arg: k.value for k in node.keywords}
+                if "help" not in kw:
+                    missing_help.append(ast.unparse(node))
+        assert not missing_help, f"{script_name}: CLI arguments missing help=: {missing_help}"
     print("PASS: test_docstrings_and_cli_help_coverage")
 
 
 if __name__ == "__main__":
     test_single_analysis_end_to_end()
     test_comparison_mode_and_source_enrichment()
+    test_dge_compare_copies_cell_counts_and_renders_offline()
     test_capping_and_no_embed_pngs()
     test_docstrings_and_cli_help_coverage()
     print("\nAll DGE_comprehensive tests passed.")

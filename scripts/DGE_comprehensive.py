@@ -17,7 +17,7 @@ static model-diagnostic PNGs are embedded directly into a single `.html` file
 with zero external CDN dependencies so it opens reliably via `file://` on both
 laptops and air-gapped HPC clusters.
 
-Interactive Features (5 Tabs)
+Interactive Features (6 Tabs)
 -----------------------------
 1. **Overview & QC**
    - Live KPI summary cards, interactive diverging bar chart of Up/Down DE
@@ -26,7 +26,20 @@ Interactive Features (5 Tabs)
      global BH-FDR indicators), and Run Manifest / Experimental Design viewer.
    - Custom overview thresholds recalculate hit counts across all cell types on
      the fly.
-2. **Differential Expression (DE)**
+2. **Cell Counts & Sample Coverage**
+   - Automatically discovers `<input_stem>_<annotation_safe>_counts.csv` (and
+     `<annotation_safe>_sample_design.csv`) from `DGE_v3.py` or
+     `<comparison_dir>/cell_counts/` from `DGE_compare.py` without requiring
+     extra CLI paths.
+   - Interactive filters for Analysis, live `Min Cells / Sample` pseudobulk
+     eligibility cutoff (preloaded from `run_manifest.json`), Heatmap Scale
+     (`Raw Counts`, `log10(Cells + 1)`, `% of Sample`), Sample Grouping,
+     Composition Mode (`100% Proportional` vs. `Absolute`), Min Total Cells,
+     and Cell-Type / Sample search.
+   - Interactive Total Cells & Eligible Samples bar chart, Per-Sample Stacked
+     Composition chart, full Cell-Type x Sample Counts Heatmap (highlighting
+     below-cutoff dropouts), and sortable Counts Matrix table with CSV export.
+3. **Differential Expression (DE)**
    - Custom filters for Analysis, Cell Type, Max within-cell-type FDR, Max
      Global BH-FDR (when present), Max Nominal p-value, Min |log2FC|, MLE vs.
      Shrunken LFC toggle (when present), Min |stat|, Min baseMean, Direction,
@@ -36,7 +49,7 @@ Interactive Features (5 Tabs)
      colorblind-safe legends, hover tooltips, click-to-highlight, PNG export,
      and plain-English interpretation callouts.
    - Sortable, paginated gene table with filtered CSV export.
-3. **Pathway Enrichment (GSEA)**
+4. **Pathway Enrichment (GSEA)**
    - Custom filters for Analysis, Cell Type, Gene-Set Collection, Max FDR
      q-val, Max Global GSEA FDR (when present), Min |NES|, Direction, Term or
      Leading-Edge Gene search, and Top-N plot count.
@@ -45,18 +58,18 @@ Interactive Features (5 Tabs)
      PNG export), plus plain-English interpretation boxes.
    - Sortable, paginated pathway table with clickable Leading-Edge gene chips
      that jump directly to the DE tab highlighted on that gene, plus CSV export.
-4. **Cross-Analysis Comparison** (active when `--comparison_dir` is provided)
+5. **Cross-Analysis Comparison** (active when `--comparison_dir` is provided)
    - Live pairwise concordance exploration across analyses for both DE
      (`log2FoldChange` or `stat`) and GSEA (`NES`), with interactive controls
      for Reference FDR, Concordance FDR, Min |log2FC|/|NES|, Min |delta| for
-     discordance, Min supporting analyses, Concordance Category, Direction, and
-     Gene/Term search.
+     shift/discordance, Min supporting analyses, Concordance Category,
+     Direction, and Gene/Term search.
    - Interactive Pairwise Concordance Scatter Plot (with identity line, live
      Pearson r, Spearman rho, % same-direction statistics, category legend, and
      PNG export), Cross-Cell-Type Concordance Heatmap (click any cell to jump
      the scatter plot to that pair), Wide Comparison Table with CSV export, and
      Recurrent Leading-Edge Genes explorer with ribosomal filtering.
-5. **Model Diagnostics & Inspection**
+6. **Model Diagnostics & Inspection**
    - Interactive Pseudobulk PCA Plot (rendered live from `pca.csv`, colorable
      by contrast variable, donor, cell_line, n_cells, or library_size),
      Interactive Sample-Sample Correlation Heatmap (`sample_correlation.csv`),
@@ -72,6 +85,7 @@ At least one of `--dge_dir` or `--comparison_dir` must be supplied:
     - `<annotation>_DE_GSEA_summary.csv`
     - `<annotation_safe>_run_manifest.json` (or legacy `run_manifest.json`)
     - `<annotation_safe>_sample_design.csv` (or legacy `sample_design.csv`)
+    - `<input_stem>_<annotation_safe>_counts.csv` (post-filtering cell counts, optional)
     - `DE/<annotation>/<cell_safe>_all_genes.csv`
     - `DE/<annotation>/all_celltypes_global_fdr.csv` (optional)
     - `GSEA/<annotation>/<cell_safe>/<gene_set>/all_pathways.csv` (optional)
@@ -82,6 +96,8 @@ At least one of `--dge_dir` or `--comparison_dir` must be supplied:
 - `--comparison_dir <path>` : Output directory from `scripts/DGE_compare.py`:
     - `comparison_manifest.json`
     - `analysis_summary_long.csv`
+    - `cell_counts/<analysis_safe>_counts.csv` (copied by `DGE_compare.py`, optional;
+      falls back to source `DGE_v3.py` directories when absent)
     - `DE/all_DE_long.csv` (or `DE/by_cell_type/*.csv`)
     - `DE/pairwise_log2FC_concordance.csv`, `DE/pairwise_stat_concordance.csv`
     - `GSEA/all_GSEA_long.csv` (or `GSEA/by_cell_type/*/*.csv`, optional)
@@ -413,9 +429,13 @@ def safe_filename(name):
     Why:
         Cell-type names frequently contain spaces, slashes, or plus signs
         (e.g., `CD4+ T / Memory`). Matching the exact sanitization regex ensures
-        DE, GSEA, and inspection files align reliably across all three scripts.
+        DE, GSEA, cell-count, and inspection files align reliably across all
+        three scripts.
     """
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_")
+    value = str(name).strip()
+    value = re.sub(r"[^\w.-]+", "_", value)
+    value = re.sub(r"_+", "_", value)
+    return value.strip("_.")
 
 
 def clean_scalar(value, col_name=None):
@@ -1266,6 +1286,229 @@ def load_comparison_gsea_tables(
 
 
 # ---------------------------------------------------------------------------
+# Post-filtering cell-count matrix (<input_stem>_<annotation_safe>_counts.csv)
+# ---------------------------------------------------------------------------
+
+def find_cell_counts_file(dge_dir, annotation, manifest=None):
+    """
+    Auto-discover `<input_stem>_<annotation_safe>_counts.csv` inside a
+    `DGE_v3.py` output directory without requiring the user to provide its path.
+
+    Why:
+        `DGE_v3.py` prefixes the post-filtering cell-type x sample count CSV
+        with `Path(args.input_file).stem`. Checking `manifest["input_file"]`
+        first and falling back to top-level `*_<annotation_safe>_counts.csv`
+        globbing finds the right file deterministically while ignoring
+        gene-level pseudobulk matrices under `pseudobulk/<annotation>/`.
+    """
+    root = Path(dge_dir)
+    ann_safe = safe_filename(annotation)
+    if manifest is None:
+        manifest = load_run_manifest(root, annotation)
+
+    input_file = manifest.get("input_file") if isinstance(manifest, dict) else None
+    if input_file:
+        stem = Path(str(input_file)).stem
+        for suffix_ann in (ann_safe, annotation):
+            exact = root / f"{stem}_{suffix_ann}_counts.csv"
+            if exact.is_file():
+                return exact
+
+    seen = set()
+    matches = []
+    for pattern in (f"*_{ann_safe}_counts.csv", f"*_{annotation}_counts.csv"):
+        for p in sorted(root.glob(pattern)):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                matches.append(p)
+
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return matches[0]
+    return None
+
+
+def find_sample_design_file(dge_dir, annotation):
+    """
+    Locate `<annotation_safe>_sample_design.csv` (or legacy `sample_design.csv`)
+    inside a `DGE_v3.py` output directory.
+    """
+    root = Path(dge_dir)
+    ann_safe = safe_filename(annotation)
+    for candidate in (
+        root / f"{ann_safe}_sample_design.csv",
+        root / f"{annotation}_sample_design.csv",
+        root / "sample_design.csv",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def parse_cell_counts_bundle(
+    counts_path,
+    design_path=None,
+    manifest=None,
+    summary_df=None,
+    min_cells_override=None,
+):
+    """
+    Parse a post-filtering cell-type x sample count CSV (and optional sample
+    design table) into a compact JSON-serializable bundle for the Cell Counts tab.
+
+    Why:
+        Embedding the full cell-type x sample count matrix alongside sample-level
+        covariates (`treatment`, `donor`, etc.) and the run's
+        `min_cells_per_sample` threshold enables live exploration of sample
+        composition, rare-population dropouts, and pseudobulk sample eligibility.
+    """
+    if counts_path is None or not Path(counts_path).is_file():
+        return None
+
+    df = read_csv_safe(counts_path, index_col=0)
+    if df.empty or df.shape[1] == 0:
+        return None
+
+    # Coerce counts to non-negative integers safely
+    numeric_df = df.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    matrix = np.rint(np.clip(numeric_df.to_numpy(dtype=float), 0.0, None)).astype(int).tolist()
+    cell_types_raw = [str(idx) for idx in numeric_df.index]
+    cell_types_safe = [safe_filename(idx) for idx in cell_types_raw]
+    samples = [str(col) for col in numeric_df.columns]
+
+    design_df = read_csv_safe(design_path) if design_path is not None else pd.DataFrame()
+    if not design_df.empty and "sample" not in design_df.columns:
+        first_col = design_df.columns[0]
+        if str(first_col).startswith("Unnamed:") or first_col == "":
+            design_df = design_df.rename(columns={first_col: "sample"})
+
+    min_cells = 20
+    min_samples_per_group = 2
+    contrast_var = None
+    if isinstance(manifest, dict):
+        if manifest.get("min_cells_per_sample") is not None:
+            try:
+                min_cells = int(manifest["min_cells_per_sample"])
+            except (TypeError, ValueError):
+                pass
+        if manifest.get("min_samples_per_group") is not None:
+            try:
+                min_samples_per_group = int(manifest["min_samples_per_group"])
+            except (TypeError, ValueError):
+                pass
+        if manifest.get("contrast_variable"):
+            contrast_var = str(manifest["contrast_variable"])
+
+    if min_cells_override is not None:
+        try:
+            min_cells = int(min_cells_override)
+        except (TypeError, ValueError):
+            pass
+
+    if not contrast_var and summary_df is not None and not summary_df.empty:
+        if "contrast_variable" in summary_df.columns:
+            non_na = summary_df["contrast_variable"].dropna()
+            if not non_na.empty:
+                contrast_var = str(non_na.iloc[0])
+
+    return {
+        "source_file": Path(counts_path).name,
+        "cell_types": cell_types_raw,
+        "cell_types_safe": cell_types_safe,
+        "samples": samples,
+        "matrix": matrix,
+        "sample_design": dataframe_to_table(design_df),
+        "min_cells_default": min_cells,
+        "min_samples_per_group": min_samples_per_group,
+        "contrast_variable": contrast_var,
+    }
+
+
+def load_comparison_cell_counts(
+    comp_dir,
+    comp_manifest,
+    analyses,
+    source_dirs,
+    annotation,
+    manifests,
+    summary_df,
+):
+    """
+    Load per-analysis cell-count bundles for a `DGE_compare.py` report, checking
+    copied files under `<comparison_dir>/cell_counts/` first and falling back to
+    source `DGE_v3.py` directories when available.
+
+    Why:
+        Checking `<comparison_dir>/cell_counts/` first makes relocated
+        comparison folders completely self-contained without user-supplied
+        file paths, while the source-directory fallback supports comparison
+        folders generated by older versions of `DGE_compare.py`.
+    """
+    root = Path(comp_dir)
+    manifest_counts = (
+        comp_manifest.get("cell_counts_files")
+        if isinstance(comp_manifest, dict) and isinstance(comp_manifest.get("cell_counts_files"), dict)
+        else {}
+    )
+    manifest_designs = (
+        comp_manifest.get("sample_design_files")
+        if isinstance(comp_manifest, dict) and isinstance(comp_manifest.get("sample_design_files"), dict)
+        else {}
+    )
+    manifest_min_cells = (
+        comp_manifest.get("min_cells_per_sample")
+        if isinstance(comp_manifest, dict) and isinstance(comp_manifest.get("min_cells_per_sample"), dict)
+        else {}
+    )
+
+    bundles = {}
+    for analysis in analyses:
+        slug = safe_filename(analysis)
+        counts_path = None
+        design_path = None
+
+        # 1. Check comparison_manifest relative path or <comp_dir>/cell_counts/<slug>_counts.csv
+        rel_c = manifest_counts.get(analysis)
+        if rel_c and (root / rel_c).is_file():
+            counts_path = root / rel_c
+        elif (root / "cell_counts" / f"{slug}_counts.csv").is_file():
+            counts_path = root / "cell_counts" / f"{slug}_counts.csv"
+
+        rel_d = manifest_designs.get(analysis)
+        if rel_d and (root / rel_d).is_file():
+            design_path = root / rel_d
+        elif (root / "cell_counts" / f"{slug}_sample_design.csv").is_file():
+            design_path = root / "cell_counts" / f"{slug}_sample_design.csv"
+
+        # 2. Fallback to reachable source DGE_v3.py directory
+        src_dir = source_dirs.get(analysis)
+        m = manifests.get(analysis) or {}
+        if counts_path is None and src_dir is not None:
+            counts_path = find_cell_counts_file(src_dir, annotation, manifest=m)
+        if design_path is None and src_dir is not None:
+            design_path = find_sample_design_file(src_dir, annotation)
+
+        sub_summary = (
+            summary_df[summary_df["analysis"] == analysis]
+            if summary_df is not None and not summary_df.empty and "analysis" in summary_df.columns
+            else summary_df
+        )
+        bundle = parse_cell_counts_bundle(
+            counts_path,
+            design_path=design_path,
+            manifest=m,
+            summary_df=sub_summary,
+            min_cells_override=manifest_min_cells.get(analysis),
+        )
+        if bundle is not None:
+            bundles[analysis] = bundle
+
+    return bundles
+
+
+# ---------------------------------------------------------------------------
 # Payload assembly (unified model for single-analysis & comparison modes)
 # ---------------------------------------------------------------------------
 
@@ -1314,6 +1557,7 @@ def build_report_payload(args):
     truncation_notes = []
     manifests = {}
     inspection_by_analysis = {}
+    cell_counts_by_analysis = {}
     comparison_manifest = None
     comparison_tables = {
         "pairwise_lfc": {"columns": [], "rows": []},
@@ -1411,6 +1655,16 @@ def build_report_payload(args):
             if insp:
                 inspection_by_analysis[analysis] = insp
 
+        cell_counts_by_analysis = load_comparison_cell_counts(
+            comp_dir,
+            comparison_manifest,
+            analyses,
+            source_dirs,
+            annotation,
+            manifests,
+            summary_df,
+        )
+
         default_title = (
             f"Comprehensive DGE & GSEA Comparison — "
             f"{comparison_manifest.get('comparison_name', comp_dir.name)}"
@@ -1468,6 +1722,15 @@ def build_report_payload(args):
         if insp:
             inspection_by_analysis[analysis_name] = insp
 
+        counts_bundle = parse_cell_counts_bundle(
+            find_cell_counts_file(dge_dir, annotation, manifest=manifest),
+            design_path=find_sample_design_file(dge_dir, annotation),
+            manifest=manifest,
+            summary_df=summary_df,
+        )
+        if counts_bundle is not None:
+            cell_counts_by_analysis[analysis_name] = counts_bundle
+
         default_title = f"Comprehensive DGE & GSEA Explorer — {analysis_name}"
         default_output = (
             dge_dir / f"{safe_filename(annotation)}_comprehensive_report.html"
@@ -1510,6 +1773,7 @@ def build_report_payload(args):
             "has_global_gsea_fdr": bool(has_global_gsea),
             "has_shrunk_lfc": bool(has_shrunk),
             "has_comparison": bool(len(analyses) >= 2),
+            "has_cell_counts": bool(cell_counts_by_analysis),
             "has_inspection": bool(any(inspection_by_analysis.values())),
             "truncation_notes": truncation_notes,
             "defaults": {
@@ -1526,6 +1790,7 @@ def build_report_payload(args):
         "manifests": manifests,
         "comparison_manifest": comparison_manifest,
         "summary": dataframe_to_table(summary_df),
+        "cell_counts": cell_counts_by_analysis,
         "de": de_by_analysis,
         "gsea": gsea_by_analysis,
         "comparison": comparison_tables,
@@ -2232,17 +2497,20 @@ def build_html_body(meta):
   <button type="button" class="tab-btn active" data-tab="overview" role="tab">
     1. Overview &amp; QC <span class="tab-badge" id="badge-overview">0</span>
   </button>
+  <button type="button" class="tab-btn" data-tab="counts" role="tab">
+    2. Cell Counts <span class="tab-badge" id="badge-counts">0</span>
+  </button>
   <button type="button" class="tab-btn" data-tab="de" role="tab">
-    2. Differential Expression <span class="tab-badge" id="badge-de">0</span>
+    3. Differential Expression <span class="tab-badge" id="badge-de">0</span>
   </button>
   <button type="button" class="tab-btn" data-tab="gsea" role="tab">
-    3. Pathway Enrichment (GSEA) <span class="tab-badge" id="badge-gsea">0</span>
+    4. Pathway Enrichment (GSEA) <span class="tab-badge" id="badge-gsea">0</span>
   </button>
   <button type="button" class="tab-btn" data-tab="compare" role="tab">
-    4. Cross-Analysis Comparison <span class="tab-badge" id="badge-compare">0</span>
+    5. Cross-Analysis Comparison <span class="tab-badge" id="badge-compare">0</span>
   </button>
   <button type="button" class="tab-btn" data-tab="diagnostics" role="tab">
-    5. Model Diagnostics &amp; Inspection <span class="tab-badge" id="badge-diag">0</span>
+    6. Model Diagnostics &amp; Inspection <span class="tab-badge" id="badge-diag">0</span>
   </button>
 </nav>
 
@@ -2267,7 +2535,7 @@ def build_html_body(meta):
         <strong>NES &amp; Tag % (GSEA):</strong> Normalized Enrichment Score (<code>NES</code>) adjusts raw enrichment for pathway size so pathways can be compared. <code>Tag %</code> indicates the fraction of pathway genes in the leading-edge subset driving enrichment. Pre-ranked GSEA uses gene-label permutation, which can be anti-conservative under inter-gene correlation.
       </div>
       <div class="glossary-item">
-        <strong>QC Status (OK / CHECK / REVIEW):</strong> Automated triage summarizing library-size imbalance, depth confounding across the contrast, dispersion/Cook's outliers, and model convergence. Always inspect Tab 5 before trusting hits in a <code>REVIEW</code> cell type.
+        <strong>QC Status (OK / CHECK / REVIEW):</strong> Automated triage summarizing library-size imbalance, depth confounding across the contrast, dispersion/Cook's outliers, and model convergence. Always inspect the Model Diagnostics tab before trusting hits in a <code>REVIEW</code> cell type.
       </div>
       <div class="glossary-item">
         <strong>Cross-Analysis Concordance:</strong> Compares direction and magnitude across runs (e.g. full cohort vs. subsets or PyDESeq2 vs. edgeR). Lower-powered subsets may miss strict FDR 0.05 yet remain directionally concordant at relaxed <code>concordance FDR</code>.
@@ -2343,7 +2611,7 @@ def build_html_body(meta):
         <ul>
           <li><strong>Live DE Max FDR &amp; Min |log2FC|:</strong> Dynamically recount Up- and Down-regulated genes directly from the full gene tables for every cell type, updating both the KPI cards and the diverging bar chart below.</li>
           <li><strong>QC Triage Status:</strong> Filter the summary table to focus on cell types flagged <code>CHECK</code> or <code>REVIEW</code> (for example, depth-confounded cell types or high outlier percentages).</li>
-          <li><strong>Click any bar</strong> in either overview chart to jump straight into Tab 2 (DE) or Tab 3 (GSEA) pre-selected on that cell type.</li>
+          <li><strong>Click any bar</strong> in either overview chart to jump straight into the Differential Expression or Pathway Enrichment tab pre-selected on that cell type.</li>
         </ul>
       </details>
     </div>
@@ -2396,7 +2664,7 @@ def build_html_body(meta):
       <div class="card-header">
         <div>
           <h3 class="card-title">Cell-Type Summary &amp; QC Triage Table</h3>
-          <p class="card-subtitle">Click column headers to sort. Depth-confounding or REVIEW flags should be checked in Tab 5.</p>
+          <p class="card-subtitle">Click column headers to sort. Depth-confounding or REVIEW flags should be checked in the Model Diagnostics tab.</p>
         </div>
         <button type="button" class="btn btn-sm" id="btn-export-ov-csv">Export CSV</button>
       </div>
@@ -2414,7 +2682,165 @@ def build_html_body(meta):
   </section>
 
   <!-- ================================================================== -->
-  <!-- TAB 2: DIFFERENTIAL EXPRESSION                                     -->
+  <!-- TAB 2: CELL COUNTS & SAMPLE COVERAGE                               -->
+  <!-- ================================================================== -->
+  <section id="tab-counts" class="tab-panel">
+    <div id="cnt-unavailable" class="card empty-state" style="display:none;">
+      <h3 style="margin-top:0;color:var(--text);">No Post-Filtering Cell Counts CSV Found</h3>
+      <p style="max-width:680px;margin:8px auto;">
+        No <code>&lt;input_stem&gt;_&lt;annotation_safe&gt;_counts.csv</code> file was found in the analysis directory
+        (or under <code>&lt;comparison_dir&gt;/cell_counts/</code>). Re-run <code>scripts/DGE_compare.py</code> to copy
+        per-analysis cell-count tables into the comparison directory automatically, or ensure the <code>DGE_v3.py</code>
+        output directory contains its top-level <code>*_counts.csv</code> file.
+      </p>
+    </div>
+
+    <div id="cnt-content">
+      <div class="kpi-grid" id="cnt-kpis"></div>
+
+      <div class="filter-panel">
+        <div class="filter-header">
+          <h2 class="filter-title">Cell Counts &amp; Pseudobulk Coverage Filters</h2>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="status-pill pill-neutral" id="cnt-source-pill">counts.csv</span>
+            <button type="button" class="btn btn-sm" id="cnt-reset">Reset Count Filters</button>
+          </div>
+        </div>
+        <div class="filter-grid">
+          <div class="field">
+            <label for="cnt-analysis">Analysis</label>
+            <select id="cnt-analysis"></select>
+          </div>
+          <div class="field">
+            <label for="cnt-min-cells">Min Cells / Sample Cutoff</label>
+            <input type="number" id="cnt-min-cells" step="1" min="1" max="10000" value="20">
+            <div class="preset-row">
+              <button type="button" class="preset-btn" data-target="cnt-min-cells" data-val="5">5</button>
+              <button type="button" class="preset-btn" data-target="cnt-min-cells" data-val="10">10</button>
+              <button type="button" class="preset-btn" data-target="cnt-min-cells" data-val="20">20</button>
+              <button type="button" class="preset-btn" data-target="cnt-min-cells" data-val="50">50</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cnt-scale">Heatmap Value Scale</label>
+            <select id="cnt-scale">
+              <option value="log10" selected>log10(Cells + 1)</option>
+              <option value="raw">Raw Cell Counts</option>
+              <option value="pct_sample">% of Sample (Composition)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cnt-group">Group / Color Samples By</label>
+            <select id="cnt-group"></select>
+          </div>
+          <div class="field">
+            <label for="cnt-comp-mode">Sample Composition Bar Mode</label>
+            <select id="cnt-comp-mode">
+              <option value="prop" selected>Proportional (100% Stacked)</option>
+              <option value="abs">Absolute Cell Counts</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cnt-sort-ct">Order Cell Types By</label>
+            <select id="cnt-sort-ct">
+              <option value="total_desc" selected>Total Cells (high → low)</option>
+              <option value="eligible_desc">Eligible Samples (high → low)</option>
+              <option value="alpha">Alphabetical (A → Z)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cnt-min-total">Min Total Cells (Cell Type)</label>
+            <input type="number" id="cnt-min-total" step="10" min="0" value="0">
+          </div>
+          <div class="field">
+            <label for="cnt-search-ct">Filter Cell Types</label>
+            <input type="text" id="cnt-search-ct" placeholder="e.g. Microglia, T cell...">
+          </div>
+          <div class="field">
+            <label for="cnt-search-sample">Filter Samples</label>
+            <input type="text" id="cnt-search-sample" placeholder="e.g. S1, Drug...">
+          </div>
+        </div>
+        <details class="guide-box">
+          <summary>Filter Guide — Exploring cell counts &amp; pseudobulk sample eligibility</summary>
+          <ul>
+            <li><strong>Min Cells / Sample Cutoff:</strong> Preloaded with the run's <code>--min_cells_per_sample</code> threshold (default <code>20</code> in <code>DGE_v3.py</code>). Samples with fewer cells than this cutoff in a given cell type are excluded from that cell type's pseudobulk DE fit. Adjust this live to explore how stricter or looser cutoffs change sample retention.</li>
+            <li><strong>Heatmap Value Scale:</strong> <code>log10(Cells + 1)</code> prevents abundant populations (thousands of cells) from washing out rare populations; switch to <code>% of Sample</code> to compare cell-type proportions across samples of unequal total yield.</li>
+            <li><strong>Group / Color Samples By:</strong> Orders and color-tags samples by experimental metadata from <code>sample_design.csv</code> (such as treatment or donor) so group-specific cell dropouts or abundance shifts are easy to spot.</li>
+          </ul>
+        </details>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Total Cells &amp; Eligible Samples by Cell Type</h3>
+              <p class="card-subtitle" id="cnt-ct-sub"></p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-export-cnt-ct-svg">Download SVG</button>
+          </div>
+          <div class="plot-wrap">
+            <div id="cnt-ct-chart" class="svg-container"></div>
+            <div class="legend-bar" id="cnt-ct-legend"></div>
+          </div>
+          <div class="interp-box">
+            <strong>Interpretation:</strong> Bar length shows total cells captured per annotation label (stacked by sample group when a grouping variable is selected). The right-hand label <code>(k/N &ge; M)</code> reports how many samples meet your active <code>Min Cells / Sample</code> cutoff. Cell types with too few eligible samples in either contrast arm cannot be fitted reliably for pseudobulk DE. Click any tested cell type to open its Differential Expression results.
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Per-Sample Cell Yield &amp; Composition</h3>
+              <p class="card-subtitle" id="cnt-comp-sub"></p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-export-cnt-comp-svg">Download SVG</button>
+          </div>
+          <div class="plot-wrap">
+            <div id="cnt-comp-chart" class="svg-container"></div>
+            <div class="legend-bar" id="cnt-comp-legend"></div>
+          </div>
+          <div class="interp-box">
+            <strong>Interpretation:</strong> In <em>Proportional (100% Stacked)</em> mode, inspect whether cell-type proportions stay broadly comparable across samples or shift dramatically with condition/donor. Switch to <em>Absolute Cell Counts</em> to identify low-yield samples whose sparse cell counts may cause multiple cell types to drop below the pseudobulk threshold.
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Cell Type &times; Sample Counts Heatmap</h3>
+            <p class="card-subtitle" id="cnt-hm-sub"></p>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-export-cnt-hm-svg">Download SVG</button>
+        </div>
+        <div class="plot-wrap">
+          <div id="cnt-heatmap" class="svg-container"></div>
+          <div class="legend-bar" id="cnt-hm-legend"></div>
+        </div>
+        <div class="interp-box">
+          <strong>Interpretation:</strong> Each tile represents one <code>(cell_type, sample)</code> count after initial sample/contrast filtering. Tiles outlined in <strong>dashed amber</strong> contain <code>1</code> to <code>M &minus; 1</code> cells (present, but excluded from pseudobulk aggregation at cutoff <code>M</code>), while pale grey tiles have <code>0</code> cells. If dashed/grey tiles cluster predominantly in one contrast group (top color bar), differential sample retention may reduce DE power or reflect strong compositional depletion.
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="table-toolbar">
+          <div>
+            <h3 class="card-title">Cell Counts Matrix &amp; Pseudobulk Eligibility Table</h3>
+            <p class="card-subtitle" id="cnt-table-sub">Click any column header to sort. Amber cells fall below the active Min Cells / Sample cutoff.</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-export-cnt-csv">Export Filtered Counts CSV</button>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="cnt-table"></table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================================================================== -->
+  <!-- TAB 3: DIFFERENTIAL EXPRESSION                                     -->
   <!-- ================================================================== -->
   <section id="tab-de" class="tab-panel">
     <div class="filter-panel">
@@ -2680,7 +3106,7 @@ def build_html_body(meta):
           <li><strong>Max FDR q-val vs. Global GSEA FDR:</strong> <code>FDR q-val</code> adjusts within one gene-set collection; <code>FDR_global</code> adjusts across all collections and cell types tested in the run. Exploratory GSEA often inspects <code>FDR &lt; 0.25</code>, while stringent reporting uses <code>FDR &lt; 0.05</code>.</li>
           <li><strong>Min |NES|:</strong> Filters on the magnitude of Normalized Enrichment Score (typically <code>|NES| ≥ 1.5</code> indicates strong coordinated enrichment).</li>
           <li><strong>Search Term or Leading-Edge Gene:</strong> Matches pathway names <em>and</em> individual genes inside <code>Lead_genes</code> — useful for checking which pathways a gene of interest drives.</li>
-          <li><strong>Clickable Leading-Edge Chips:</strong> Clicking any gene chip in the table jumps to Tab 2 (DE) for the same analysis &amp; cell type and highlights that gene on the Volcano and MA plots.</li>
+          <li><strong>Clickable Leading-Edge Chips:</strong> Clicking any gene chip in the table jumps to the Differential Expression tab for the same analysis &amp; cell type and highlights that gene on the Volcano and MA plots.</li>
         </ul>
       </details>
     </div>
@@ -2734,7 +3160,7 @@ def build_html_body(meta):
       <div class="table-toolbar">
         <div>
           <h3 class="card-title">Filtered Pathway Enrichment Table</h3>
-          <p class="card-subtitle">Click any leading-edge gene chip to inspect that gene's DE statistics in Tab 2.</p>
+          <p class="card-subtitle">Click any leading-edge gene chip to inspect that gene's DE statistics in the Differential Expression tab.</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <label style="font-size:12px;color:var(--text-muted);">Rows/page
@@ -3212,6 +3638,7 @@ def build_javascript():
     cmpPageSize: 25,
     sqcSort: { col: "cooks_q99", asc: false },
     leSort: { col: "n_analyses", asc: false },
+    cntSort: { col: "total_cells", asc: false },
     // Cache unpacked arrays so repeated filter tweaks stay instant
     deCache: {},
     gseaCache: {},
@@ -4116,7 +4543,602 @@ def build_javascript():
   }
 
   // -------------------------------------------------------------------------
-  // 5. TAB 2: Differential Expression
+  // -------------------------------------------------------------------------
+  // 4B. TAB 2: Cell Counts & Sample Coverage
+  // -------------------------------------------------------------------------
+  function countHeatColor(t) {
+    // Colorblind-safe sequential pale-sky -> teal -> deep-navy ramp
+    const c = Math.max(0, Math.min(1, t));
+    const r = Math.round(240 - c * (240 - 16));
+    const g = Math.round(249 - c * (249 - 78));
+    const b = Math.round(255 - c * (255 - 139));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function initCountsTab() {
+    const countsByAnalysis = DATA.cell_counts || {};
+    const avail = (META.analyses || []).filter(a => countsByAnalysis[a]);
+    if (!avail.length) {
+      document.getElementById("badge-counts").textContent = "0";
+      document.getElementById("cnt-unavailable").style.display = "block";
+      document.getElementById("cnt-content").style.display = "none";
+      return;
+    }
+
+    const defaultA = avail.includes(META.reference_analysis) ? META.reference_analysis : avail[0];
+    fillSelect(document.getElementById("cnt-analysis"), avail.map(a => ({ value: a, label: a })), defaultA);
+
+    const syncAnalysisDefaults = () => {
+      const a = document.getElementById("cnt-analysis").value;
+      const bundle = countsByAnalysis[a];
+      if (!bundle) return;
+      document.getElementById("cnt-min-cells").value = bundle.min_cells_default ?? 20;
+
+      // Populate Group / Color Samples By dropdown from sample_design
+      const dCols = (bundle.sample_design && bundle.sample_design.columns) || [];
+      const metaCols = dCols.filter(c => c !== "sample");
+      const opts = [{ value: "", label: "None (sample order)" }].concat(
+        metaCols.map(c => ({ value: c, label: c }))
+      );
+      const pref = bundle.contrast_variable && metaCols.includes(bundle.contrast_variable)
+        ? bundle.contrast_variable
+        : (metaCols[0] || "");
+      fillSelect(document.getElementById("cnt-group"), opts, pref);
+    };
+
+    syncAnalysisDefaults();
+
+    document.getElementById("cnt-analysis").addEventListener("change", () => {
+      syncAnalysisDefaults();
+      renderCountsTab();
+    });
+    for (const id of [
+      "cnt-min-cells", "cnt-scale", "cnt-group", "cnt-comp-mode",
+      "cnt-sort-ct", "cnt-min-total", "cnt-search-ct", "cnt-search-sample"
+    ]) {
+      document.getElementById(id).addEventListener("input", renderCountsTab);
+      document.getElementById(id).addEventListener("change", renderCountsTab);
+    }
+    document.getElementById("cnt-reset").addEventListener("click", () => {
+      syncAnalysisDefaults();
+      document.getElementById("cnt-scale").value = "log10";
+      document.getElementById("cnt-comp-mode").value = "prop";
+      document.getElementById("cnt-sort-ct").value = "total_desc";
+      document.getElementById("cnt-min-total").value = 0;
+      document.getElementById("cnt-search-ct").value = "";
+      document.getElementById("cnt-search-sample").value = "";
+      renderCountsTab();
+    });
+
+    document.getElementById("btn-export-cnt-ct-svg").addEventListener("click", () => {
+      exportSvg("cnt-ct-chart", `cell_counts_by_celltype_${document.getElementById("cnt-analysis").value}.svg`);
+    });
+    document.getElementById("btn-export-cnt-comp-svg").addEventListener("click", () => {
+      exportSvg("cnt-comp-chart", `sample_composition_${document.getElementById("cnt-analysis").value}.svg`);
+    });
+    document.getElementById("btn-export-cnt-hm-svg").addEventListener("click", () => {
+      exportSvg("cnt-heatmap", `cell_counts_heatmap_${document.getElementById("cnt-analysis").value}.svg`);
+    });
+
+    renderCountsTab();
+  }
+
+  function renderCountsTab() {
+    const countsByAnalysis = DATA.cell_counts || {};
+    const analysis = document.getElementById("cnt-analysis").value;
+    const bundle = countsByAnalysis[analysis];
+    if (!bundle) return;
+
+    const minCells = Math.max(1, Math.round(finiteOr(document.getElementById("cnt-min-cells").value, bundle.min_cells_default ?? 20)));
+    const scale = document.getElementById("cnt-scale").value;
+    const groupCol = document.getElementById("cnt-group").value;
+    const compMode = document.getElementById("cnt-comp-mode").value;
+    const sortCt = document.getElementById("cnt-sort-ct").value;
+    const minTotal = Math.max(0, finiteOr(document.getElementById("cnt-min-total").value, 0));
+    const searchCt = document.getElementById("cnt-search-ct").value.trim().toLowerCase();
+    const searchSample = document.getElementById("cnt-search-sample").value.trim().toLowerCase();
+
+    document.getElementById("cnt-source-pill").textContent =
+      `${bundle.source_file} (${bundle.cell_types.length} cell types × ${bundle.samples.length} samples)`;
+
+    // Build sample metadata map {sample: rowObj}
+    const designRows = unpackTable(bundle.sample_design);
+    const metaBySample = {};
+    for (const r of designRows) {
+      if (r.sample !== undefined && r.sample !== null) metaBySample[String(r.sample)] = r;
+    }
+
+    // Filter and order samples (group together when groupCol is active)
+    let sampleIndices = bundle.samples.map((s, idx) => ({
+      idx,
+      sample: s,
+      group: groupCol && metaBySample[s] ? String(metaBySample[s][groupCol] ?? "NA") : ""
+    })).filter(item => {
+      if (!searchSample) return true;
+      return item.sample.toLowerCase().includes(searchSample) || item.group.toLowerCase().includes(searchSample);
+    });
+
+    if (groupCol) {
+      sampleIndices.sort((a, b) => a.group.localeCompare(b.group) || a.sample.localeCompare(b.sample));
+    }
+
+    const groupLevels = groupCol ? Array.from(new Set(sampleIndices.map(s => s.group))) : [];
+    const groupColors = {};
+    groupLevels.forEach((lv, i) => { groupColors[lv] = PALETTE[i % PALETTE.length]; });
+
+    // Full sample totals (across all cell types in matrix, for accurate % composition)
+    const sampleTotalsAll = new Array(bundle.samples.length).fill(0);
+    for (let i = 0; i < bundle.cell_types.length; i++) {
+      const row = bundle.matrix[i] || [];
+      for (let j = 0; j < bundle.samples.length; j++) {
+        sampleTotalsAll[j] += (row[j] || 0);
+      }
+    }
+
+    // Summarize and filter cell types across visible samples
+    const minSampPerGrp = bundle.min_samples_per_group || 2;
+    let ctEntries = [];
+    for (let i = 0; i < bundle.cell_types.length; i++) {
+      const rawName = bundle.cell_types[i];
+      const safeName = (bundle.cell_types_safe && bundle.cell_types_safe[i]) || rawName;
+      if (searchCt && !rawName.toLowerCase().includes(searchCt)) continue;
+
+      const fullRow = bundle.matrix[i] || [];
+      const counts = sampleIndices.map(s => fullRow[s.idx] || 0);
+      const total = counts.reduce((acc, v) => acc + v, 0);
+      if (total < minTotal) continue;
+
+      const eligible = counts.filter(v => v >= minCells).length;
+      const sortedCounts = counts.slice().sort((a, b) => a - b);
+      const mid = Math.floor(sortedCounts.length / 2);
+      const median = sortedCounts.length
+        ? (sortedCounts.length % 2 ? sortedCounts[mid] : (sortedCounts[mid - 1] + sortedCounts[mid]) / 2)
+        : 0;
+
+      // Per-group totals and per-group eligible sample counts
+      const byGroupTotal = {};
+      const byGroupElig = {};
+      for (const lv of groupLevels) { byGroupTotal[lv] = 0; byGroupElig[lv] = 0; }
+      sampleIndices.forEach((s, k) => {
+        if (groupCol) {
+          byGroupTotal[s.group] += counts[k];
+          if (counts[k] >= minCells) byGroupElig[s.group]++;
+        }
+      });
+
+      const passesPseudobulk = groupLevels.length >= 2
+        ? groupLevels.every(lv => byGroupElig[lv] >= minSampPerGrp)
+        : eligible >= 2 * minSampPerGrp;
+
+      ctEntries.push({
+        rawIdx: i,
+        cell_type: rawName,
+        cell_type_safe: safeName,
+        counts,
+        total_cells: total,
+        eligible_samples: eligible,
+        median_cells: median,
+        byGroupTotal,
+        byGroupElig,
+        passesPseudobulk
+      });
+    }
+
+    if (sortCt === "total_desc") {
+      ctEntries.sort((a, b) => b.total_cells - a.total_cells || a.cell_type.localeCompare(b.cell_type));
+    } else if (sortCt === "eligible_desc") {
+      ctEntries.sort((a, b) => b.eligible_samples - a.eligible_samples || b.total_cells - a.total_cells);
+    } else {
+      ctEntries.sort((a, b) => a.cell_type.localeCompare(b.cell_type));
+    }
+
+    // Update badge & KPI strip
+    document.getElementById("badge-counts").textContent = String(bundle.cell_types.length);
+    const grandTotal = ctEntries.reduce((s, r) => s + r.total_cells, 0);
+    const nCtEligible = ctEntries.filter(r => r.passesPseudobulk).length;
+    const totalPairs = ctEntries.length * sampleIndices.length;
+    const eligPairs = ctEntries.reduce((s, r) => s + r.eligible_samples, 0);
+    const pctPairs = totalPairs ? ((100 * eligPairs) / totalPairs).toFixed(1) + "%" : "0%";
+    const grpSummary = groupLevels.length
+      ? groupLevels.map(lv => `${escHtml(lv)}: ${sampleIndices.filter(s => s.group === lv).length}`).join(" · ")
+      : `Source: ${escHtml(bundle.source_file)}`;
+
+    document.getElementById("cnt-kpis").innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">Total Cells Shown</div>
+        <div class="kpi-value">${grandTotal.toLocaleString()}</div>
+        <div class="kpi-sub">Across ${ctEntries.length} cell type(s) &times; ${sampleIndices.length} sample(s)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Pseudobulk-Ready Cell Types</div>
+        <div class="kpi-value">${nCtEligible} <span style="font-size:14px;color:var(--text-muted);font-weight:500;">/ ${ctEntries.length}</span></div>
+        <div class="kpi-sub">&ge; ${minSampPerGrp} eligible samples (${minCells}+ cells) per group</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Samples Displayed</div>
+        <div class="kpi-value">${sampleIndices.length}</div>
+        <div class="kpi-sub">${grpSummary}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Cell-Type &times; Sample Coverage</div>
+        <div class="kpi-value">${pctPairs}</div>
+        <div class="kpi-sub">${eligPairs.toLocaleString()} of ${totalPairs.toLocaleString()} pairs have &ge; ${minCells} cells</div>
+      </div>
+    `;
+
+    renderCountsByCellTypeSvg(ctEntries, sampleIndices, minCells, groupCol, groupLevels, groupColors, analysis);
+    renderSampleCompositionSvg(ctEntries, sampleIndices, compMode, groupCol, groupColors);
+    renderCountsHeatmapSvg(ctEntries, sampleIndices, sampleTotalsAll, minCells, scale, groupCol, groupLevels, groupColors);
+    renderCountsTable(ctEntries, sampleIndices, minCells, analysis);
+  }
+
+  function renderCountsByCellTypeSvg(ctEntries, sampleIndices, minCells, groupCol, groupLevels, groupColors, analysis) {
+    const el = document.getElementById("cnt-ct-chart");
+    const legEl = document.getElementById("cnt-ct-legend");
+    document.getElementById("cnt-ct-sub").textContent =
+      `${analysis} · Cutoff ≥ ${minCells} cells/sample (${sampleIndices.length} samples)`;
+
+    if (!ctEntries.length || !sampleIndices.length) {
+      el.innerHTML = `<div class="empty-state">No cell types or samples match the current count filters.</div>`;
+      legEl.innerHTML = "";
+      return;
+    }
+
+    if (groupCol && groupLevels.length) {
+      legEl.innerHTML = groupLevels.map(lv =>
+        `<span class="legend-item"><span class="legend-swatch square" style="background:${groupColors[lv]};"></span>${escHtml(groupCol)}: ${escHtml(lv)}</span>`
+      ).join("") + `<span class="legend-item" style="color:var(--text-muted);">Right label = Total cells (eligible/total samples)</span>`;
+    } else {
+      legEl.innerHTML = `<span class="legend-item"><span class="legend-swatch square" style="background:var(--down);"></span>Total cells across samples</span><span class="legend-item" style="color:var(--text-muted);">Right label = Total cells (eligible/total samples)</span>`;
+    }
+
+    const rowH = 26;
+    const padL = 175, padR = 115, padT = 18, padB = 30;
+    const w = 640;
+    const h = Math.max(170, padT + padB + ctEntries.length * rowH);
+    const maxTot = Math.max(1, ...ctEntries.map(r => r.total_cells));
+    const plotW = w - padL - padR;
+
+    let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;">`;
+    svg += `<rect width="${w}" height="${h}" fill="#ffffff"/>`;
+
+    for (const t of niceTicks(0, maxTot, 4)) {
+      const px = padL + (t / maxTot) * plotW;
+      svg += `<line x1="${px}" y1="${padT - 4}" x2="${px}" y2="${h - padB}" stroke="#edf1f7"/>`;
+      svg += `<text x="${px}" y="${h - padB + 14}" text-anchor="middle" font-size="10" fill="#52627a">${t.toLocaleString()}</text>`;
+    }
+
+    const testedSet = new Set(META.cell_types || []);
+    ctEntries.forEach((r, i) => {
+      const y = padT + i * rowH;
+      const lbl = r.cell_type.length > 24 ? r.cell_type.slice(0, 22) + "…" : r.cell_type;
+      const isTested = testedSet.has(r.cell_type_safe);
+      svg += `<g class="cnt-ct-row" data-idx="${i}" data-ct="${escHtml(r.cell_type_safe)}" data-tested="${isTested ? "1" : "0"}" style="cursor:${isTested ? "pointer" : "default"};">`;
+      svg += `<text x="${padL - 8}" y="${y + rowH / 2 + 4}" text-anchor="end" font-size="11" fill="${r.passesPseudobulk ? "#14213d" : "#64748b"}">${escHtml(lbl)}</text>`;
+
+      let curX = padL;
+      if (groupCol && groupLevels.length) {
+        for (const lv of groupLevels) {
+          const bw = ((r.byGroupTotal[lv] || 0) / maxTot) * plotW;
+          if (bw > 0) {
+            svg += `<rect x="${curX}" y="${y + 4}" width="${bw}" height="${rowH - 8}" fill="${groupColors[lv]}" opacity="0.88"/>`;
+            curX += bw;
+          }
+        }
+      } else {
+        const bw = (r.total_cells / maxTot) * plotW;
+        svg += `<rect x="${padL}" y="${y + 4}" width="${bw}" height="${rowH - 8}" rx="2" fill="${COLORS.down}" opacity="0.88"/>`;
+        curX = padL + bw;
+      }
+
+      const tagColor = r.passesPseudobulk ? "#006b4e" : "#8c5300";
+      svg += `<text x="${curX + 5}" y="${y + rowH / 2 + 3.5}" font-size="10" font-weight="600" fill="${tagColor}">${r.total_cells.toLocaleString()} (${r.eligible_samples}/${sampleIndices.length})</text>`;
+      svg += `</g>`;
+    });
+
+    svg += `</svg>`;
+    el.innerHTML = svg;
+
+    el.querySelectorAll(".cnt-ct-row").forEach(g => {
+      g.addEventListener("mousemove", evt => {
+        const r = ctEntries[Number(g.dataset.idx)];
+        const pairs = [
+          ["Total cells", r.total_cells.toLocaleString()],
+          ["Median cells / sample", fmtNum(r.median_cells, 1)],
+          [`Samples ≥ ${minCells} cells`, `${r.eligible_samples} / ${sampleIndices.length}`],
+          ["Pseudobulk-ready", r.passesPseudobulk ? "Yes" : "Below group sample cutoff"]
+        ];
+        for (const lv of groupLevels) {
+          pairs.push([`${groupCol}=${lv}`, `${(r.byGroupTotal[lv] || 0).toLocaleString()} cells (${r.byGroupElig[lv] || 0} elig.)`]);
+        }
+        showTooltip(evt, r.cell_type, pairs);
+      });
+      g.addEventListener("mouseleave", hideTooltip);
+      g.addEventListener("click", () => {
+        if (g.dataset.tested === "1") jumpToDe(analysis, g.dataset.ct);
+      });
+    });
+  }
+
+  function renderSampleCompositionSvg(ctEntries, sampleIndices, compMode, groupCol, groupColors) {
+    const el = document.getElementById("cnt-comp-chart");
+    const legEl = document.getElementById("cnt-comp-legend");
+    document.getElementById("cnt-comp-sub").textContent =
+      compMode === "prop" ? "100% stacked cell-type composition per sample" : "Absolute stacked cell counts per sample";
+
+    if (!ctEntries.length || !sampleIndices.length) {
+      el.innerHTML = `<div class="empty-state">No samples available for composition plot.</div>`;
+      legEl.innerHTML = "";
+      return;
+    }
+
+    // Color top 10 cell types distinctly; group remainder into "Other"
+    const byAbund = ctEntries.slice().sort((a, b) => b.total_cells - a.total_cells);
+    const topCts = byAbund.slice(0, 10);
+    const restCts = byAbund.slice(10);
+    const ctColorMap = {};
+    topCts.forEach((r, i) => { ctColorMap[r.cell_type] = PALETTE[i % PALETTE.length]; });
+
+    let legHtml = topCts.map(r =>
+      `<span class="legend-item"><span class="legend-swatch square" style="background:${ctColorMap[r.cell_type]};"></span>${escHtml(r.cell_type)}</span>`
+    ).join("");
+    if (restCts.length) {
+      legHtml += `<span class="legend-item"><span class="legend-swatch square" style="background:#94a3b8;"></span>Other (${restCts.length} cell types)</span>`;
+    }
+    legEl.innerHTML = legHtml;
+
+    const sampleTotals = sampleIndices.map((_, sIdx) =>
+      ctEntries.reduce((acc, r) => acc + (r.counts[sIdx] || 0), 0)
+    );
+    const maxSampleTot = Math.max(1, ...sampleTotals);
+
+    const rowH = 22;
+    const padL = 135, padR = 56, padT = 18, padB = 30;
+    const w = 640;
+    const h = Math.max(170, padT + padB + sampleIndices.length * rowH);
+    const plotW = w - padL - padR;
+
+    let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;">`;
+    svg += `<rect width="${w}" height="${h}" fill="#ffffff"/>`;
+
+    const maxAxis = compMode === "prop" ? 100 : maxSampleTot;
+    for (const t of niceTicks(0, maxAxis, 4)) {
+      const px = padL + (t / maxAxis) * plotW;
+      svg += `<line x1="${px}" y1="${padT - 4}" x2="${px}" y2="${h - padB}" stroke="#edf1f7"/>`;
+      svg += `<text x="${px}" y="${h - padB + 14}" text-anchor="middle" font-size="10" fill="#52627a">${compMode === "prop" ? t + "%" : t.toLocaleString()}</text>`;
+    }
+
+    sampleIndices.forEach((sObj, sIdx) => {
+      const y = padT + sIdx * rowH;
+      const tot = sampleTotals[sIdx];
+      const denom = compMode === "prop" ? (tot || 1) : maxSampleTot;
+      const lbl = sObj.sample.length > 18 ? sObj.sample.slice(0, 16) + "…" : sObj.sample;
+
+      if (groupCol && sObj.group) {
+        svg += `<rect x="${padL - 8}" y="${y + 4}" width="4" height="${rowH - 8}" fill="${groupColors[sObj.group] || COLORS.slate}"/>`;
+      }
+      svg += `<text x="${padL - 12}" y="${y + rowH / 2 + 3.5}" text-anchor="end" font-size="10.5" fill="#14213d">${escHtml(lbl)}</text>`;
+
+      let curX = padL;
+      for (const r of topCts) {
+        const c = r.counts[sIdx] || 0;
+        if (c <= 0) continue;
+        const bw = (c / denom) * plotW;
+        const pct = tot ? ((100 * c) / tot).toFixed(1) + "%" : "0%";
+        svg += `<rect class="cnt-comp-seg" data-sample="${escHtml(sObj.sample)}" data-grp="${escHtml(sObj.group || "—")}" data-ct="${escHtml(r.cell_type)}" data-c="${c}" data-pct="${pct}" x="${curX}" y="${y + 3}" width="${bw}" height="${rowH - 6}" fill="${ctColorMap[r.cell_type]}" opacity="0.9"/>`;
+        curX += bw;
+      }
+      if (restCts.length) {
+        const restSum = restCts.reduce((acc, r) => acc + (r.counts[sIdx] || 0), 0);
+        if (restSum > 0) {
+          const bw = (restSum / denom) * plotW;
+          const pct = tot ? ((100 * restSum) / tot).toFixed(1) + "%" : "0%";
+          svg += `<rect class="cnt-comp-seg" data-sample="${escHtml(sObj.sample)}" data-grp="${escHtml(sObj.group || "—")}" data-ct="Other (${restCts.length} cell types)" data-c="${restSum}" data-pct="${pct}" x="${curX}" y="${y + 3}" width="${bw}" height="${rowH - 6}" fill="#94a3b8" opacity="0.9"/>`;
+          curX += bw;
+        }
+      }
+      svg += `<text x="${curX + 4}" y="${y + rowH / 2 + 3.5}" font-size="9.5" fill="#52627a">${tot.toLocaleString()}</text>`;
+    });
+
+    svg += `</svg>`;
+    el.innerHTML = svg;
+
+    el.querySelectorAll(".cnt-comp-seg").forEach(rect => {
+      rect.addEventListener("mousemove", evt => {
+        showTooltip(evt, `${rect.dataset.sample} · ${rect.dataset.ct}`, [
+          ["Cell count", Number(rect.dataset.c).toLocaleString()],
+          ["% of sample", rect.dataset.pct],
+          ["Sample group", rect.dataset.grp]
+        ]);
+      });
+      rect.addEventListener("mouseleave", hideTooltip);
+    });
+  }
+
+  function renderCountsHeatmapSvg(ctEntries, sampleIndices, sampleTotalsAll, minCells, scale, groupCol, groupLevels, groupColors) {
+    const el = document.getElementById("cnt-heatmap");
+    const legEl = document.getElementById("cnt-hm-legend");
+    const scaleLabel = scale === "log10" ? "log10(Cells + 1)" : (scale === "pct_sample" ? "% of Sample" : "Raw Cell Counts");
+    document.getElementById("cnt-hm-sub").textContent =
+      `${ctEntries.length} cell types × ${sampleIndices.length} samples · Color = ${scaleLabel} · Dashed amber = 1 to ${minCells - 1} cells`;
+
+    if (!ctEntries.length || !sampleIndices.length) {
+      el.innerHTML = `<div class="empty-state">No cells match the active filters.</div>`;
+      legEl.innerHTML = "";
+      return;
+    }
+
+    // Compute scaled values & range
+    let maxScaled = 0;
+    const scaledMat = ctEntries.map(r =>
+      r.counts.map((c, k) => {
+        const origSampleIdx = sampleIndices[k].idx;
+        const sTot = sampleTotalsAll[origSampleIdx] || 1;
+        const v = scale === "log10" ? Math.log10(c + 1) : (scale === "pct_sample" ? (100 * c) / sTot : c);
+        if (v > maxScaled) maxScaled = v;
+        return v;
+      })
+    );
+    maxScaled = maxScaled || 1;
+
+    const nS = sampleIndices.length;
+    const cellW = Math.max(24, Math.min(58, Math.floor(1100 / Math.max(1, nS))));
+    const cellH = 26;
+    const grpBarH = groupCol ? 14 : 0;
+    const padL = 185, padT = 92 + grpBarH, padR = 26, padB = 18;
+    const w = padL + nS * cellW + padR;
+    const h = padT + ctEntries.length * cellH + padB;
+
+    let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;">`;
+    svg += `<rect width="${w}" height="${h}" fill="#ffffff"/>`;
+
+    // Sample labels & optional group annotation bar along the top
+    sampleIndices.forEach((sObj, j) => {
+      const x = padL + j * cellW;
+      const lbl = sObj.sample.length > 16 ? sObj.sample.slice(0, 14) + "…" : sObj.sample;
+      svg += `<text x="${x + cellW / 2}" y="${padT - grpBarH - 7}" transform="rotate(-45 ${x + cellW / 2} ${padT - grpBarH - 7})" text-anchor="start" font-size="10" fill="#14213d">${escHtml(lbl)}</text>`;
+      if (groupCol) {
+        svg += `<rect x="${x + 1}" y="${padT - grpBarH - 2}" width="${cellW - 2}" height="${grpBarH - 3}" rx="2" fill="${groupColors[sObj.group] || COLORS.slate}"/>`;
+      }
+    });
+
+    ctEntries.forEach((r, i) => {
+      const y = padT + i * cellH;
+      const lbl = r.cell_type.length > 25 ? r.cell_type.slice(0, 23) + "…" : r.cell_type;
+      svg += `<text x="${padL - 8}" y="${y + cellH / 2 + 4}" text-anchor="end" font-size="11" fill="#14213d">${escHtml(lbl)}</text>`;
+
+      r.counts.forEach((c, j) => {
+        const x = padL + j * cellW;
+        const sv = scaledMat[i][j];
+        const frac = sv / maxScaled;
+        const bg = c === 0 ? "#f1f5f9" : countHeatColor(frac);
+        const below = c > 0 && c < minCells;
+        const sObj = sampleIndices[j];
+        const sTot = sampleTotalsAll[sObj.idx] || 1;
+        const pctSample = ((100 * c) / sTot).toFixed(1) + "%";
+        const pctCt = r.total_cells ? ((100 * c) / r.total_cells).toFixed(1) + "%" : "0%";
+
+        svg += `<g class="cnt-hm-tile" data-ct="${escHtml(r.cell_type)}" data-s="${escHtml(sObj.sample)}" data-grp="${escHtml(sObj.group || "—")}" data-c="${c}" data-ps="${pctSample}" data-pct="${pctCt}" data-elig="${c >= minCells ? "Yes" : (c === 0 ? "No (0 cells)" : `Below cutoff (< ${minCells})`)}">`;
+        svg += `<rect x="${x + 1}" y="${y + 1}" width="${cellW - 2}" height="${cellH - 2}" rx="2" fill="${bg}" ${below ? 'stroke="#d97706" stroke-width="1.5" stroke-dasharray="3 2"' : 'stroke="#ffffff" stroke-width="0.8"'}/>`;
+        if (cellW >= 32) {
+          const txt = scale === "pct_sample" ? Math.round((100 * c) / sTot) + "%" : (c >= 10000 ? (c / 1000).toFixed(1) + "k" : String(c));
+          const tCol = c === 0 ? "#94a3b8" : (frac > 0.55 ? "#ffffff" : "#14213d");
+          svg += `<text x="${x + cellW / 2}" y="${y + cellH / 2 + 3.5}" text-anchor="middle" font-size="9.5" font-weight="${c >= minCells ? "600" : "400"}" fill="${tCol}">${txt}</text>`;
+        }
+        svg += `</g>`;
+      });
+    });
+
+    svg += `</svg>`;
+    el.innerHTML = svg;
+
+    const maxDisp = scale === "pct_sample" ? maxScaled.toFixed(1) + "%" : (scale === "log10" ? maxScaled.toFixed(2) : Math.round(maxScaled).toLocaleString());
+    let leg = `
+      <span class="legend-item"><strong>${escHtml(scaleLabel)}:</strong> 0 <span style="display:inline-block;width:90px;height:10px;border-radius:3px;background:linear-gradient(90deg,rgb(240,249,255),rgb(128,164,197),rgb(16,78,139));vertical-align:middle;margin:0 4px;"></span> ${maxDisp}</span>
+      <span class="legend-item"><span class="legend-swatch square" style="background:#f1f5f9;border:1px solid #cbd5e1;"></span>0 cells</span>
+      <span class="legend-item"><span class="legend-swatch square" style="background:#e0f2fe;border:1.5px dashed #d97706;"></span>1–${Math.max(1, minCells - 1)} cells (below cutoff)</span>
+    `;
+    if (groupCol && groupLevels.length) {
+      leg += groupLevels.map(lv =>
+        `<span class="legend-item"><span class="legend-swatch square" style="background:${groupColors[lv]};"></span>${escHtml(groupCol)}: ${escHtml(lv)}</span>`
+      ).join("");
+    }
+    legEl.innerHTML = leg;
+
+    el.querySelectorAll(".cnt-hm-tile").forEach(tile => {
+      tile.addEventListener("mousemove", evt => {
+        showTooltip(evt, `${tile.dataset.ct} · ${tile.dataset.s}`, [
+          ["Cell count", Number(tile.dataset.c).toLocaleString()],
+          ["% of sample", tile.dataset.ps],
+          ["% of cell type", tile.dataset.pct],
+          ["Sample group", tile.dataset.grp],
+          [`Passes ≥ ${minCells} cutoff`, tile.dataset.elig]
+        ]);
+      });
+      tile.addEventListener("mouseleave", hideTooltip);
+    });
+  }
+
+  function renderCountsTable(ctEntries, sampleIndices, minCells, analysis) {
+    const table = document.getElementById("cnt-table");
+    const rows = ctEntries.map(r => {
+      const obj = {
+        cell_type: r.cell_type,
+        total_cells: r.total_cells,
+        eligible_samples: r.eligible_samples,
+        median_cells: r.median_cells
+      };
+      sampleIndices.forEach((sObj, j) => {
+        obj["s_" + sObj.sample] = r.counts[j];
+      });
+      return obj;
+    });
+
+    const cols = [
+      { key: "cell_type", label: "Cell Type", num: false },
+      { key: "total_cells", label: "Total Cells", num: true },
+      { key: "eligible_samples", label: `Eligible (≥${minCells})`, num: true },
+      { key: "median_cells", label: "Median / Sample", num: true },
+      ...sampleIndices.map(sObj => ({ key: "s_" + sObj.sample, label: sObj.sample, num: true, isSample: true }))
+    ];
+
+    const sortCol = cols.some(c => c.key === STATE.cntSort.col) ? STATE.cntSort.col : "total_cells";
+    const sorted = sortRows(rows, sortCol, STATE.cntSort.asc);
+
+    let thead = "<thead><tr>";
+    for (const c of cols) {
+      const ind = sortCol === c.key ? (STATE.cntSort.asc ? "▲" : "▼") : "";
+      thead += `<th class="${c.num ? "num" : ""}" data-col="${escHtml(c.key)}">${escHtml(c.label)}<span class="sort-ind">${ind}</span></th>`;
+    }
+    thead += "</tr></thead><tbody>";
+
+    if (!sorted.length) {
+      thead += `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--text-muted);padding:18px;">No cell types match the active filters.</td></tr>`;
+    } else {
+      for (const r of sorted) {
+        thead += `<tr>
+          <td><strong>${escHtml(r.cell_type)}</strong></td>
+          <td class="num"><strong>${fmtInt(r.total_cells)}</strong></td>
+          <td class="num">${r.eligible_samples} / ${sampleIndices.length}</td>
+          <td class="num">${fmtNum(r.median_cells, 1)}</td>`;
+        for (const sObj of sampleIndices) {
+          const v = r["s_" + sObj.sample];
+          const bg = v === 0 ? "background:#f8fafc;color:#94a3b8;" : (v < minCells ? "background:#fef6e4;color:#8c5300;" : "");
+          thead += `<td class="num" style="${bg}">${fmtInt(v)}</td>`;
+        }
+        thead += `</tr>`;
+      }
+    }
+    thead += "</tbody>";
+    table.innerHTML = thead;
+
+    table.querySelectorAll("th[data-col]").forEach(th => {
+      th.addEventListener("click", () => {
+        const col = th.dataset.col;
+        if (STATE.cntSort.col === col) STATE.cntSort.asc = !STATE.cntSort.asc;
+        else { STATE.cntSort.col = col; STATE.cntSort.asc = col === "cell_type"; }
+        renderCountsTable(ctEntries, sampleIndices, minCells, analysis);
+      });
+    });
+
+    document.getElementById("btn-export-cnt-csv").onclick = () => {
+      const exportCols = ["cell_type", "total_cells", "eligible_samples", "median_cells", ...sampleIndices.map(s => s.sample)];
+      const exportRows = sorted.map(r => {
+        const o = {
+          cell_type: r.cell_type,
+          total_cells: r.total_cells,
+          eligible_samples: r.eligible_samples,
+          median_cells: r.median_cells
+        };
+        for (const s of sampleIndices) o[s.sample] = r["s_" + s.sample];
+        return o;
+      });
+      exportCsv(exportRows, exportCols, `cell_counts_${analysis}_filtered.csv`);
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. TAB 3: Differential Expression
   // -------------------------------------------------------------------------
   function initDeTab() {
     const analyses = META.analyses || [];
@@ -5777,7 +6799,8 @@ def build_javascript():
     hideTooltip();
     // Re-render visible canvases because hidden tabs have width === 0 on initial load
     requestAnimationFrame(() => {
-      if (tabName === "de") renderDeTab();
+      if (tabName === "counts") renderCountsTab();
+      else if (tabName === "de") renderDeTab();
       else if (tabName === "gsea") renderGseaTab();
       else if (tabName === "compare") { renderCompareTab(); renderCompareHeatmap(); }
       else if (tabName === "diagnostics") renderDiagnosticsTab();
@@ -5849,8 +6872,9 @@ def build_javascript():
       }, 150);
     });
 
-    // Initialize all five tabs
+    // Initialize all six tabs
     initOverview();
+    initCountsTab();
     initDeTab();
     initGseaTab();
     initCompareTab();
@@ -5927,7 +6951,8 @@ def main(argv=None):
         f"Gene-set collections: {len(meta['gene_sets'])}"
     )
     print(
-        f"  Optional features detected — Global DE FDR: {meta['has_global_de_fdr']}, "
+        f"  Optional features detected — Cell Counts: {meta['has_cell_counts']}, "
+        f"Global DE FDR: {meta['has_global_de_fdr']}, "
         f"Global GSEA FDR: {meta['has_global_gsea_fdr']}, "
         f"Shrunken LFC: {meta['has_shrunk_lfc']}, "
         f"Model Diagnostics: {meta['has_inspection']}"
