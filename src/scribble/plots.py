@@ -42,6 +42,9 @@ def plot_annotation_sankey(
     fig : plotly.graph_objects.Figure
         Plotly Sankey figure.
     """
+    import plotly.graph_objects as go
+    import plotly.express as px
+
     # --------------------------------------------------
     # 1. Extract annotation hierarchy
     # --------------------------------------------------
