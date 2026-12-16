@@ -1,5 +1,262 @@
 #!/usr/bin/env python
 
+# ---------- Annotation plot ---------
+def plot_annotation_sankey(
+    adata,
+    columns=("level1", "level2", "level3"),
+    output="celltype_sankey.svg",
+    width=1800,
+    height=1200,
+    font_size=16,
+    node_thickness=22,
+    node_pad=18,
+    min_cells=1,
+    show_counts=True,
+):
+    """
+    Generate a publication-quality Sankey diagram of hierarchical
+    cell-type annotations from an AnnData object.
+    Parameters
+    ----------
+    adata : AnnData
+        Annotated single-cell dataset.
+    columns : tuple
+        Annotation hierarchy columns in adata.obs.
+    output : str
+        Output SVG filename.
+    width, height : int
+        Figure dimensions.
+    font_size : int
+        Annotation label font size.
+    node_thickness : int
+        Width of Sankey nodes.
+    node_pad : int
+        Vertical spacing between nodes.
+    min_cells : int
+        Minimum number of cells required for a complete
+        annotation path to be included.
+    show_counts : bool
+        Append cell counts to node labels.
+    Returns
+    -------
+    fig : plotly.graph_objects.Figure
+        Plotly Sankey figure.
+    """
+    # --------------------------------------------------
+    # 1. Extract annotation hierarchy
+    # --------------------------------------------------
+    df = adata.obs[list(columns)].copy()
+    for col in columns:
+        df[col] = (
+            df[col]
+            .astype("string")
+            .fillna("Unannotated")
+        )
+    # Count complete annotation paths
+    paths = (
+        df.groupby(list(columns), observed=True)
+        .size()
+        .reset_index(name="count")
+    )
+    paths = paths[paths["count"] >= min_cells].copy()
+    if paths.empty:
+        raise ValueError("No annotation paths meet min_cells.")
+    # --------------------------------------------------
+    # 2. Construct nodes
+    # --------------------------------------------------
+    node_ids = []
+    node_labels = []
+    node_levels = []
+    node_counts = []
+    for level, col in enumerate(columns):
+        counts = (
+            paths.groupby(col)["count"]
+            .sum()
+            .sort_values(ascending=False)
+        )
+        for annotation, count in counts.items():
+            node_ids.append((level, annotation))
+            node_levels.append(level)
+            node_counts.append(int(count))
+            if show_counts:
+                label = f"{annotation} ({count:,})"
+            else:
+                label = annotation
+            node_labels.append(label)
+    node_index = {
+        node_id: i
+        for i, node_id in enumerate(node_ids)
+    }
+    # --------------------------------------------------
+    # 3. Assign colours from Level 1
+    # --------------------------------------------------
+    level1_labels = (
+        paths.groupby(columns[0])["count"]
+        .sum()
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    palette = (
+        px.colors.qualitative.Dark24
+        + px.colors.qualitative.Light24
+        + px.colors.qualitative.Alphabet
+    )
+    level1_colors = {
+        label: palette[i % len(palette)]
+        for i, label in enumerate(level1_labels)
+    }
+    # Determine dominant Level 1 ancestor
+    ancestor_counts = {}
+    for level, col in enumerate(columns):
+        grouped = (
+            paths.groupby([col, columns[0]])["count"]
+            .sum()
+        )
+        for annotation in paths[col].unique():
+            if level == 0:
+                ancestor_counts[(level, annotation)] = annotation
+                continue
+            subset = grouped.loc[annotation]
+            if isinstance(subset, pd.Series):
+                ancestor = subset.idxmax()
+            else:
+                ancestor = annotation
+            ancestor_counts[(level, annotation)] = ancestor
+    node_colors = [
+        level1_colors[ancestor_counts[node_id]]
+        for node_id in node_ids
+    ]
+    # --------------------------------------------------
+    # 4. Construct links
+    # --------------------------------------------------
+    sources = []
+    targets = []
+    values = []
+    link_colors = []
+    def rgba(hex_color, alpha=0.35):
+        hex_color = hex_color.lstrip("#")
+        r, g, b = (
+            int(hex_color[i:i+2], 16)
+            for i in (0, 2, 4)
+        )
+        return f"rgba({r},{g},{b},{alpha})"
+    for level in range(len(columns) - 1):
+        source_col = columns[level]
+        target_col = columns[level + 1]
+        # Group by Level 1 ancestry and adjacent levels
+        group_cols = list(dict.fromkeys([
+            columns[0],
+            source_col,
+            target_col
+        ]))
+        grouped = (
+            paths.groupby(group_cols, observed=True)["count"]
+            .sum()
+            .reset_index()
+        )
+        for _, row in grouped.iterrows():
+            source = node_index[
+                (level, row[source_col])
+            ]
+            target = node_index[
+                (level + 1, row[target_col])
+            ]
+            sources.append(source)
+            targets.append(target)
+            values.append(int(row["count"]))
+            ancestor = row[columns[0]]
+            link_colors.append(
+                rgba(level1_colors[ancestor])
+            )
+    # Validate links before plotting
+    print(f"Constructed {len(sources)} Sankey links")
+    print(f"Total link weight: {sum(values):,}")
+    if not sources:
+        raise ValueError(
+            "No Sankey links were constructed. "
+            "Check annotation paths and grouping."
+        )
+    # --------------------------------------------------
+    # 5. Node positions
+    # --------------------------------------------------
+    n_levels = len(columns)
+    node_x = [
+        0.02 + level * 0.96 / (n_levels - 1)
+        for level in node_levels
+    ]
+    # Automatic vertical layout
+    node_y = [None] * len(node_ids)
+    # --------------------------------------------------
+    # 6. Build Sankey
+    # --------------------------------------------------
+    fig = go.Figure(
+        data=[
+            go.Sankey(
+                arrangement="snap",
+                node=dict(
+                    pad=node_pad,
+                    thickness=node_thickness,
+                    line=dict(
+                        color="rgba(40,40,40,0.35)",
+                        width=0.5,
+                    ),
+                    label=node_labels,
+                    color=node_colors,
+                    x=node_x,
+                    hovertemplate=(
+                        "%{label}<extra></extra>"
+                    ),
+                ),
+                link=dict(
+                    source=sources,
+                    target=targets,
+                    value=values,
+                    color=link_colors,
+                    hovertemplate=(
+                        "%{source.label} → "
+                        "%{target.label}<br>"
+                        "%{value:,} cells"
+                        "<extra></extra>"
+                    ),
+                ),
+                valueformat=",",
+            )
+        ]
+    )
+    # --------------------------------------------------
+    # 7. Publication styling
+    # --------------------------------------------------
+    fig.update_layout(
+        title=dict(
+            text="Cell-type annotation hierarchy",
+            x=0.5,
+            xanchor="center",
+            font=dict(size=24),
+        ),
+        font=dict(
+            family="Arial",
+            size=font_size,
+            color="#222222",
+        ),
+        paper_bgcolor="white",
+        plot_bgcolor="white",
+        width=width,
+        height=height,
+        margin=dict(
+            l=180,
+            r=220,
+            t=100,
+            b=60,
+        ),
+    )
+    # --------------------------------------------------
+    # 8. Export
+    # --------------------------------------------------
+    fig.write_image(output, format="svg")
+    print(f"Saved Sankey diagram: {output}")
+    return fig
+
+
 # ---------- Hexbin density plot ---------
 def qc_hexbin_ax(
     ax,
