@@ -211,6 +211,7 @@ for required_snippet in [
     "miloR::countCells(",
     "miloR::calcNhoodDistance(",
     "miloR::testNhoods",
+    'test_args$reduced.dim <- "EMBEDDING"',
     "miloR::annotateNhoods(",
     "set.seed(42L)",
     "levels = c(contrast_ref, contrast_test)",

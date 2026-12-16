@@ -932,6 +932,9 @@ test_args <- list(
     fdr.weighting = fdr_weighting,
     norm.method = norm_method
 )
+if ("reduced.dim" %in% names(formals(miloR::testNhoods))) {{
+    test_args$reduced.dim <- "EMBEDDING"
+}}
 if (!is.null(model_contrasts)) {{
     test_args$model.contrasts <- model_contrasts
 }}

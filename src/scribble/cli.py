@@ -5,6 +5,7 @@ __license__ = "GNU GPL v3.0"
 
 import argparse
 import sys
+from scribble.trajectory import add_trajectory_arguments
 from scribble.utils import apply_manifest
 
 #from pandas.core.arrays.base import InterpolateOptions
@@ -365,7 +366,7 @@ GitHub: https://github.com/gibberwocky/scribble
     curate_parser.add_argument("--high_reassignment", type=float, default=0.30)
 
 
-    # -------------- Curate ------------
+    # -------------- Isolate ------------
     isolate_parser = subparsers.add_parser("isolate",
         description="""
         [WIP] Isolate cells from selected clusters, re-process and cluster.
@@ -596,6 +597,13 @@ GitHub: https://github.com/gibberwocky/scribble
     pseudotime_parser.add_argument("--manifest",
         help="Load parameters from a previous Scribble JSON manifest")
 
+    # ------------- Trajectory -------------
+    trajectory_parser = subparsers.add_parser(
+        "trajectory",
+        help="Infer lineage trajectories, pseudotime, and TF regulator programmes",
+    )
+    add_trajectory_arguments(trajectory_parser)
+
 
     # ------------- Monod prep -------------
     premonod_parser = subparsers.add_parser(
@@ -666,6 +674,7 @@ GitHub: https://github.com/gibberwocky/scribble
         "proteins": ("scribble.protein_expr", "run_protein_expr"),
         "similarity": ("scribble.similarity", "run_similarity"),
         "pseudotime": ("scribble.pseudotime", "run_pseudotime"),
+        "trajectory": ("scribble.trajectory", "run_trajectory"),
         "cellxgene": ("scribble.cellxgene", "run_cellxgene")
     }
     module_path, func_name = COMMANDS[args.command]

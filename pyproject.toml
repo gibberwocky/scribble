@@ -25,6 +25,17 @@ dge = [
 dev = [
     "pytest",
 ]
+trajectory = [
+    "scFates",
+    "decoupler",
+    "omnipath",
+    "harmonypy",
+    "pygam",
+    "statsmodels",
+    "gseapy",
+    "openpyxl",
+    "scikit-misc",
+]
 
 [project.scripts]
 scribble = "scribble.cli:main"
