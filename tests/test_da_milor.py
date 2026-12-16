@@ -205,13 +205,14 @@ r_src = r_file.read_text(encoding="utf-8")
 
 # 1. Verify canonical Bioconductor miloR pipeline calls and contrast safety
 for required_snippet in [
+    "S4Vectors::SimpleList(PCA = emb_mat)",
     "miloR::Milo(",
     "miloR::buildGraph(",
     "miloR::makeNhoods",
     "miloR::countCells(",
     "miloR::calcNhoodDistance(",
     "miloR::testNhoods",
-    'test_args$reduced.dim <- "EMBEDDING"',
+    'test_args$reduced.dim <- "PCA"',
     "miloR::annotateNhoods(",
     "set.seed(42L)",
     "levels = c(contrast_ref, contrast_test)",

@@ -835,7 +835,17 @@ emb_mat <- matrix(raw_vec, nrow = n_cells, ncol = d_eff)
 rownames(emb_mat) <- cell_ids
 colnames(emb_mat) <- paste0("DIM_", seq_len(d_eff))
 
+# Helper to inspect concrete S4 method formals on Milo objects rather than the
+# S4 generic stub (whose formals are often just `x, ...`)
+milo_formals <- function(fn) {{
+    m <- tryCatch(methods::selectMethod(fn, "Milo"), error = function(e) NULL)
+    if (is.null(m)) return(names(formals(fn)))
+    names(formals(m@.Data))
+}}
+
 # 2. Construct lightweight SingleCellExperiment -> Milo object
+# Store the user's latent embedding (--embedding) under the canonical "PCA"
+# reducedDim slot expected by default across all miloR S4 methods.
 dummy_assay <- Matrix::sparseMatrix(
     i = integer(0), j = integer(0), x = numeric(0),
     dims = c(1L, n_cells),
@@ -844,13 +854,13 @@ dummy_assay <- Matrix::sparseMatrix(
 sce <- SingleCellExperiment::SingleCellExperiment(
     assays = list(logcounts = dummy_assay),
     colData = S4Vectors::DataFrame(obs_df, row.names = cell_ids),
-    reducedDims = S4Vectors::SimpleList(EMBEDDING = emb_mat)
+    reducedDims = S4Vectors::SimpleList(PCA = emb_mat)
 )
 milo_obj <- miloR::Milo(sce)
 
 # 3. Build kNN graph, sample & refine neighbourhoods, and count cells per sample
 message(sprintf("[miloR] Building kNN graph (k=%d, d=%d)...", k_val, d_eff))
-milo_obj <- miloR::buildGraph(milo_obj, k = k_val, d = d_eff, reduced.dim = "EMBEDDING")
+milo_obj <- miloR::buildGraph(milo_obj, k = k_val, d = d_eff, reduced.dim = "PCA")
 
 message(sprintf("[miloR] Sampling & refining neighbourhoods (prop=%.3f, scheme=%s)...", prop_val, refinement_scheme))
 set.seed({int(cfg['random_seed'])}L)
@@ -860,9 +870,9 @@ make_args <- list(
     k = k_val,
     d = d_eff,
     refined = TRUE,
-    reduced_dims = "EMBEDDING"
+    reduced_dims = "PCA"
 )
-if ("refinement_scheme" %in% names(formals(miloR::makeNhoods))) {{
+if ("refinement_scheme" %in% milo_formals(miloR::makeNhoods)) {{
     make_args$refinement_scheme <- refinement_scheme
 }}
 milo_obj <- do.call(miloR::makeNhoods, make_args)
@@ -876,7 +886,7 @@ milo_obj <- miloR::countCells(
 
 if (identical(fdr_weighting, "k-distance")) {{
     message("[miloR] Computing within/between-neighbourhood distances for k-distance SpatialFDR...")
-    milo_obj <- miloR::calcNhoodDistance(milo_obj, d = d_eff, reduced.dim = "EMBEDDING")
+    milo_obj <- miloR::calcNhoodDistance(milo_obj, d = d_eff, reduced.dim = "PCA")
 }}
 
 # 4. Prepare sample-level design table aligned to colnames(nhoodCounts(milo_obj))
@@ -932,8 +942,8 @@ test_args <- list(
     fdr.weighting = fdr_weighting,
     norm.method = norm_method
 )
-if ("reduced.dim" %in% names(formals(miloR::testNhoods))) {{
-    test_args$reduced.dim <- "EMBEDDING"
+if ("reduced.dim" %in% milo_formals(miloR::testNhoods)) {{
+    test_args$reduced.dim <- "PCA"
 }}
 if (!is.null(model_contrasts)) {{
     test_args$model.contrasts <- model_contrasts
