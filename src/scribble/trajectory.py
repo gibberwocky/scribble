@@ -873,6 +873,20 @@ def infer_trajectory(
     )
     plt.close()
 
+    sc.pl.umap(
+        adata_traj,
+        color=cluster_field,
+        legend_loc="right margin",
+        frameon=False,
+        show=False,
+    )
+    plt.savefig(
+        plotdir / f"umap_{trajectory_name}_cluster.png",
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.close()
+
     graph_kwargs = {"basis": "umap"}
     if _supports_kwarg(scf.pl.graph, "show"):
         graph_kwargs["show"] = False
@@ -1930,6 +1944,7 @@ def run_trajectory(args) -> dict[str, object]:
         "tables": [],
         "plots": [
             str(plot_dir / f"umap_{trajectory_name}.png"),
+            str(plot_dir / f"umap_{trajectory_name}_cluster.png"),
             str(plot_dir / f"umap_{trajectory_name}_tree.png"),
             str(plot_dir / f"umap_{trajectory_name}_pseudo.png"),
         ],
