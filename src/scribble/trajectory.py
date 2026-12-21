@@ -840,9 +840,9 @@ def infer_trajectory(
     plotdir = Path(plotdir)
     plotdir.mkdir(parents=True, exist_ok=True)
 
-    sc.pp.neighbours(
+    sc.pp.neighbors(
         adata_traj,
-        n_neighbours=neighbours,
+        n_neighbors=neighbours,
         use_rep=representation,
         random_state=seed,
     )
