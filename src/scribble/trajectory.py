@@ -410,7 +410,7 @@ def validate_lineage_inputs(
     celltype: str,
     batch: str | None,
     sample_col: str = "sample",
-    neighbors: int = 20,
+    neighbours: int = 20,
     nodes: int = 10,
 ) -> None:
     """Validate cell counts, root cells, celltype groups, batch, and sample columns."""
@@ -419,11 +419,11 @@ def validate_lineage_inputs(
             f"No cells matched clusters {clusters} in adata.obs['{cluster_field}']."
         )
 
-    min_required = max(10, neighbors + 1, nodes + 1)
+    min_required = max(10, neighbours + 1, nodes + 1)
     if adata_lineage.n_obs < min_required:
         raise ValueError(
             f"Lineage has only {adata_lineage.n_obs} cells, which is below the minimum "
-            f"{min_required} required for neighbors={neighbors} and nodes={nodes}."
+            f"{min_required} required for neighbours={neighbours} and nodes={nodes}."
         )
 
     observed_clusters = set(adata_lineage.obs[cluster_field].astype(str).unique())
@@ -824,7 +824,7 @@ def infer_trajectory(
     adata_traj,
     representation: str,
     root: str,
-    neighbors: int,
+    neighbours: int,
     nodes: int,
     celltype: str,
     plotdir: Path,
@@ -840,9 +840,9 @@ def infer_trajectory(
     plotdir = Path(plotdir)
     plotdir.mkdir(parents=True, exist_ok=True)
 
-    sc.pp.neighbors(
+    sc.pp.neighbours(
         adata_traj,
-        n_neighbors=neighbors,
+        n_neighbours=neighbours,
         use_rep=representation,
         random_state=seed,
     )
@@ -1698,7 +1698,7 @@ def add_trajectory_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         "--neighbours",
         type=int,
         default=20,
-        help="Number of nearest neighbors for graph/UMAP construction (default: 20)",
+        help="Number of nearest neighbours for graph/UMAP construction (default: 20)",
     )
     parser.add_argument(
         "--nodes",
@@ -1863,7 +1863,7 @@ def run_trajectory(args) -> dict[str, object]:
         celltype=args.celltype,
         batch=args.batch,
         sample_col=sample_col,
-        neighbors=args.neighbors,
+        neighbours=args.neighbours,
         nodes=args.nodes,
     )
 
@@ -1917,7 +1917,7 @@ def run_trajectory(args) -> dict[str, object]:
         adata_traj=adata_traj,
         representation=representation,
         root=root,
-        neighbors=args.neighbors,
+        neighbours=args.neighbours,
         nodes=args.nodes,
         celltype=args.celltype,
         plotdir=plot_dir,
