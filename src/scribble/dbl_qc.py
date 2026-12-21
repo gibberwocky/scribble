@@ -104,7 +104,7 @@ def run_dbl_qc(args):
         scrublet_scores = None
         scrub_thresh = np.nan
         if args.scrublet:
-            sc.external.pp.scrublet(ad_sample, expected_doublet_rate=args.scrublet_expected, threshold=None)
+            sc.pp.scrublet(ad_sample, expected_doublet_rate=args.scrublet_expected, threshold=None)
             scrublet_scores = ad_sample.obs["doublet_score"].values
             scrublet_auto_threshold = float(ad_sample.uns.get("scrublet", {}).get("threshold", np.nan))
             #scrublet_pred = ad_sample.obs["predicted_doublet"].values

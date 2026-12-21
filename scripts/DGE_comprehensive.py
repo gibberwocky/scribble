@@ -12,10 +12,10 @@ by `scripts/DGE_v3.py` and/or `scripts/DGE_compare.py`.
 
 Unlike the static summary tables produced by `scripts/DGE_report.py`, the HTML
 report generated here is designed to act as the primary user-facing interface
-for the entire analysis. All data, styling, plotting code, and (optionally)
-static model-diagnostic PNGs are embedded directly into a single `.html` file
-with zero external CDN dependencies so it opens reliably via `file://` on both
-laptops and air-gapped HPC clusters.
+for the entire analysis. All data, styling, and interactive plotting code are
+embedded directly into a single `.html` file with zero external CDN
+dependencies and no static PNG images so it opens reliably via `file://` on
+both laptops and air-gapped HPC clusters.
 
 Interactive Features (6 Tabs)
 -----------------------------
@@ -74,9 +74,10 @@ Interactive Features (6 Tabs)
      by contrast variable, donor, cell_line, n_cells, or library_size),
      Interactive Sample-Sample Correlation Heatmap (`sample_correlation.csv`),
      Sample Library Size & Size-Factor Bar Charts (`sample_qc.csv`, colored by
-     contrast group to expose depth confounding), embedded Dispersion/BCV and
-     Cook's Distance PNG diagnostics, Sample QC table, and full
-     `diagnostics.txt` viewer.
+     contrast group to expose depth confounding), Interactive Dispersion/BCV Fit
+     (`dispersion.csv`, with gene-level hover metrics, trend-curve hover, gene
+     highlighting, and click-to-DE links), Interactive Cook's Distance Boxplots
+     (`cooks_by_sample.csv`), Sample QC table, and full `diagnostics.txt` viewer.
 
 Inputs
 ------
@@ -92,7 +93,7 @@ At least one of `--dge_dir` or `--comparison_dir` must be supplied:
     - `GSEA/<annotation>/all_pathways_global_fdr.csv` (optional)
     - `inspection/<annotation>/<cell_safe>/` (`pca.csv`,
       `sample_correlation.csv`, `sample_qc.csv`, `diagnostics.txt`,
-      `dispersion.png`, `cooks_by_sample.png`; optional)
+      `dispersion.csv`, `cooks_by_sample.csv`; optional)
 - `--comparison_dir <path>` : Output directory from `scripts/DGE_compare.py`:
     - `comparison_manifest.json`
     - `analysis_summary_long.csv`
@@ -128,7 +129,6 @@ Multi-analysis `DGE_compare.py` comparison (auto-discovers source diagnostics):
 """
 
 import argparse
-import base64
 from datetime import datetime, timezone
 import html
 import json
@@ -173,7 +173,7 @@ GSEA_EMBED_COLUMNS = [
 ]
 
 # Scientific-notation / high-precision columns (preserve significant digits
-# instead of rounding small p-values like 1e-12 down to 0.0000)
+# instead of rounding small p-values, dispersions, or Cook's distances down to 0.0)
 HIGH_PRECISION_COLS = {
     "pval",
     "FDR",
@@ -183,6 +183,28 @@ HIGH_PRECISION_COLS = {
     "FWER p-val",
     "n_cells_contrast_pval",
     "library_size_contrast_pval",
+    "mean_count",
+    "genewise_dispersion",
+    "fitted_dispersion",
+    "final_dispersion",
+    "tagwise_dispersion",
+    "trended_dispersion",
+    "common_dispersion",
+    "ql_dispersion",
+    "min",
+    "whisker_low",
+    "q05",
+    "q25",
+    "median",
+    "q75",
+    "q95",
+    "q99",
+    "whisker_high",
+    "max",
+    "max_cooks",
+    "median_cooks",
+    "cooks_q95",
+    "cooks_q99",
 }
 
 # Standard floating-point decimal places for non-p-value numeric columns
@@ -391,11 +413,12 @@ def parse_args(argv=None):
     parser.add_argument(
         "--embed_pngs",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
-            "Embed static diagnostic PNG plots (dispersion.png and "
-            "cooks_by_sample.png) as base64 data URIs inside the HTML file so "
-            "the Diagnostics tab works completely offline."
+            "Deprecated no-op kept for CLI backwards compatibility. All "
+            "diagnostic plots (including Dispersion/BCV and Cook's distance) "
+            "are now rendered interactively from CSV files with no static "
+            "PNG images embedded in the HTML report."
         ),
     )
 
@@ -501,26 +524,6 @@ def dataframe_to_table(df, columns=None):
     for tup in sub.itertuples(index=False, name=None):
         rows.append([clean_scalar(val, col) for val, col in zip(tup, cols)])
     return {"columns": cols, "rows": rows}
-
-
-def encode_png_data_uri(path):
-    """
-    Read a PNG image from disk and return a `data:image/png;base64,...` URI,
-    or `None` if the file does not exist or cannot be read.
-
-    Why:
-        Embedding diagnostic PNGs (`dispersion.png`, `cooks_by_sample.png`)
-        inline makes the generated HTML report portable as a single file.
-    """
-    p = Path(path)
-    if not p.is_file():
-        return None
-    try:
-        raw = p.read_bytes()
-        b64 = base64.b64encode(raw).decode("ascii")
-        return f"data:image/png;base64,{b64}"
-    except OSError:
-        return None
 
 
 def safe_json_for_script(obj):
@@ -935,25 +938,205 @@ def load_gsea_tables_from_dge_dir(
     return tables, sorted(gene_sets), has_global
 
 
+def load_dispersion_from_cell_dir(cell_dir, max_genes=0):
+    """
+    Load structured per-gene dispersion/BCV data from `dispersion.csv` inside a
+    cell-type inspection directory for interactive plotting in the HTML report.
+
+    Why:
+        Reading `dispersion.csv` (exported by `DGE_v3.py`) removes the need for
+        static `dispersion.png` images while enabling gene-level hover metrics,
+        outlier inspection, trend-curve hover, and click-through to the DE tab.
+    """
+    df = read_csv_safe(Path(cell_dir) / "dispersion.csv")
+    if df.empty:
+        return None
+
+    # edgeR schema
+    if "ave_log_cpm" in df.columns or "tagwise_dispersion" in df.columns:
+        num_cols = (
+            "ave_log_cpm",
+            "tagwise_dispersion",
+            "trended_dispersion",
+            "common_dispersion",
+            "ql_dispersion",
+            "ql_df_prior",
+        )
+        work = df.copy()
+        for col in num_cols:
+            if col in work.columns:
+                work[col] = pd.to_numeric(work[col], errors="coerce")
+
+        common_bcv = None
+        if "common_dispersion" in work.columns:
+            valid_common = work["common_dispersion"].dropna()
+            valid_common = valid_common[np.isfinite(valid_common) & (valid_common > 0)]
+            if not valid_common.empty:
+                common_bcv = clean_scalar(
+                    math.sqrt(float(valid_common.iloc[0])),
+                    col_name="common_dispersion",
+                )
+
+        if "ave_log_cpm" not in work.columns:
+            return None
+        has_tag = (
+            work["tagwise_dispersion"].gt(0) & np.isfinite(work["tagwise_dispersion"])
+            if "tagwise_dispersion" in work.columns
+            else pd.Series(False, index=work.index)
+        )
+        has_trend = (
+            work["trended_dispersion"].gt(0) & np.isfinite(work["trended_dispersion"])
+            if "trended_dispersion" in work.columns
+            else pd.Series(False, index=work.index)
+        )
+        work = work[np.isfinite(work["ave_log_cpm"]) & (has_tag | has_trend)].copy()
+        if work.empty:
+            return None
+
+        work = work.sort_values("ave_log_cpm", ascending=True).reset_index(drop=True)
+        if max_genes > 0 and len(work) > max_genes:
+            out_mask = pd.Series(False, index=work.index)
+            if "is_outlier" in work.columns:
+                out_mask |= work["is_outlier"].fillna(False).astype(bool)
+            if "ql_outlier" in work.columns:
+                out_mask |= work["ql_outlier"].fillna(False).astype(bool)
+            keep_idx = set(work.index[out_mask].tolist())
+            remaining = max(0, max_genes - len(keep_idx))
+            if remaining > 0:
+                candidates = work.index[~out_mask].to_numpy()
+                if len(candidates) <= remaining:
+                    keep_idx.update(candidates.tolist())
+                else:
+                    sample_pos = np.linspace(0, len(candidates) - 1, num=remaining, dtype=int)
+                    keep_idx.update(candidates[sample_pos].tolist())
+            work = work.loc[sorted(keep_idx)].reset_index(drop=True)
+
+        cols = [
+            c
+            for c in (
+                "gene",
+                "ave_log_cpm",
+                "tagwise_dispersion",
+                "trended_dispersion",
+                "ql_dispersion",
+                "ql_df_prior",
+                "is_outlier",
+                "ql_outlier",
+            )
+            if c in work.columns
+        ]
+        tbl = dataframe_to_table(work, columns=cols)
+        return {"method": "edger", "common_bcv": common_bcv, **tbl}
+
+    # PyDESeq2 schema
+    if "mean_count" in df.columns or "final_dispersion" in df.columns:
+        num_cols = (
+            "mean_count",
+            "genewise_dispersion",
+            "fitted_dispersion",
+            "final_dispersion",
+        )
+        work = df.copy()
+        for col in num_cols:
+            if col in work.columns:
+                work[col] = pd.to_numeric(work[col], errors="coerce")
+
+        if "mean_count" not in work.columns:
+            return None
+        valid_mean = np.isfinite(work["mean_count"]) & work["mean_count"].gt(0)
+        any_disp = pd.Series(False, index=work.index)
+        for dcol in ("genewise_dispersion", "fitted_dispersion", "final_dispersion"):
+            if dcol in work.columns:
+                any_disp |= np.isfinite(work[dcol]) & work[dcol].gt(0)
+        work = work[valid_mean & any_disp].copy()
+        if work.empty:
+            return None
+
+        work = work.sort_values("mean_count", ascending=True).reset_index(drop=True)
+        if max_genes > 0 and len(work) > max_genes:
+            out_mask = (
+                work["is_outlier"].fillna(False).astype(bool)
+                if "is_outlier" in work.columns
+                else pd.Series(False, index=work.index)
+            )
+            keep_idx = set(work.index[out_mask].tolist())
+            remaining = max(0, max_genes - len(keep_idx))
+            if remaining > 0:
+                candidates = work.index[~out_mask].to_numpy()
+                if len(candidates) <= remaining:
+                    keep_idx.update(candidates.tolist())
+                else:
+                    sample_pos = np.linspace(0, len(candidates) - 1, num=remaining, dtype=int)
+                    keep_idx.update(candidates[sample_pos].tolist())
+            work = work.loc[sorted(keep_idx)].reset_index(drop=True)
+
+        cols = [
+            c
+            for c in (
+                "gene",
+                "mean_count",
+                "genewise_dispersion",
+                "fitted_dispersion",
+                "final_dispersion",
+                "is_outlier",
+                "map_converged",
+            )
+            if c in work.columns
+        ]
+        tbl = dataframe_to_table(work, columns=cols)
+        return {"method": "pydeseq2", **tbl}
+
+    return None
+
+
+def load_cooks_from_cell_dir(cell_dir):
+    """
+    Load per-sample Cook's distance boxplot summary statistics from
+    `cooks_by_sample.csv` inside a cell-type inspection directory.
+
+    Why:
+        Embedding the pre-aggregated quantiles, Tukey whiskers, and top
+        influential genes keeps the HTML file compact while supporting full
+        interactive log-scale boxplots and hover inspection without PNGs.
+    """
+    df = read_csv_safe(Path(cell_dir) / "cooks_by_sample.csv")
+    if df.empty:
+        return None
+
+    has_valid = False
+    if "n_valid" in df.columns:
+        n_valid = pd.to_numeric(df["n_valid"], errors="coerce").fillna(0)
+        has_valid = bool((n_valid > 0).any())
+    if not has_valid:
+        for col in ("median", "q99", "max"):
+            if col in df.columns:
+                vals = pd.to_numeric(df[col], errors="coerce")
+                if bool((np.isfinite(vals) & vals.gt(0)).any()):
+                    has_valid = True
+                    break
+    if not has_valid:
+        return None
+
+    return dataframe_to_table(df)
+
+
 def load_inspection_from_dge_dir(
     dge_dir,
     annotation,
     summary_df=None,
     manifest=None,
-    embed_pngs=True,
+    max_genes=0,
 ):
     """
     Load per-cell-type model diagnostics from `inspection/<annotation>/<cell_safe>/`
     including `pca.csv`, `sample_correlation.csv`, `sample_qc.csv`,
-    `diagnostics.txt`, and (optionally) base64-encoded `dispersion.png` and
-    `cooks_by_sample.png`.
+    `diagnostics.txt`, `dispersion.csv`, and `cooks_by_sample.csv`.
 
     Why:
-        Parsing `pca.csv`, `sample_correlation.csv`, and `sample_qc.csv` into
-        structured JSON lets the Diagnostics tab render interactive hoverable
-        PCA, sample-correlation, and library-size plots instead of static PNGs,
-        while still embedding `dispersion.png` and `cooks_by_sample.png` where
-        the underlying per-gene arrays are not exported to CSV.
+        Parsing all diagnostic tables into structured JSON lets the Diagnostics
+        tab render every plot interactively (PCA, correlation heatmap, library
+        size bars, dispersion/BCV fit, and Cook's distance boxplots) with hover
+        details and crisp PNG/SVG exports instead of static embedded PNGs.
     """
     root = Path(dge_dir)
     insp_root = None
@@ -1047,17 +1230,14 @@ def load_inspection_from_dge_dir(
             except OSError:
                 pass
 
-        # 5. Optional base64-encoded static diagnostic PNGs
-        if embed_pngs:
-            images = {}
-            disp_uri = encode_png_data_uri(cell_dir / "dispersion.png")
-            if disp_uri:
-                images["dispersion"] = disp_uri
-            cooks_uri = encode_png_data_uri(cell_dir / "cooks_by_sample.png")
-            if cooks_uri:
-                images["cooks"] = cooks_uri
-            if images:
-                entry["images"] = images
+        # 5. Structured dispersion/BCV and Cook's distance tables for interactive plots
+        disp_data = load_dispersion_from_cell_dir(cell_dir, max_genes=max_genes)
+        if disp_data is not None:
+            entry["dispersion"] = disp_data
+
+        cooks_data = load_cooks_from_cell_dir(cell_dir)
+        if cooks_data is not None:
+            entry["cooks"] = cooks_data
 
         if entry:
             result[cell_safe] = entry
@@ -1347,6 +1527,394 @@ def find_sample_design_file(dge_dir, annotation):
     return None
 
 
+def _coerce_optional_bool(value):
+    """Parse a JSON/CSV boolean-like value into True, False, or None."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _read_sample_design_df(design_path):
+    """
+    Load a sample design CSV and normalize an unnamed index column to `sample`.
+    """
+    if design_path is None or not Path(design_path).is_file():
+        return pd.DataFrame()
+    df = read_csv_safe(design_path)
+    if not df.empty and "sample" not in df.columns:
+        first_col = df.columns[0]
+        if str(first_col).startswith("Unnamed:") or first_col == "":
+            df = df.rename(columns={first_col: "sample"})
+    return df
+
+
+def summarize_donor_replicate_collapse(design_df, manifest=None, summary_df=None):
+    """
+    Summarize per-stratum (`donor`, `contrast_level`) sample counts before and
+    after applying `DGE_v3.py`'s `--collapse_donor_replicates` option, together
+    with an automated interpretation of whether the resulting counts are likely
+    to be problematic for fixed-effect pseudobulk GLMs.
+
+    Why:
+        The DE and GSEA results in the report depend directly on whether
+        within-donor replicate samples were collapsed into one pseudobulk
+        profile per `(donor, contrast_level)` stratum. Computing both before
+        and after counts regardless of which flag was selected makes
+        pseudoreplication risk and post-collapse power loss immediately visible.
+    """
+    manifest = manifest if isinstance(manifest, dict) else {}
+
+    # Option status from manifest (True / False / None if unavailable)
+    collapse_applied = _coerce_optional_bool(manifest.get("collapse_donor_replicates"))
+    drop_singletons = _coerce_optional_bool(manifest.get("drop_singleton_unpaired_donors"))
+    require_informative = _coerce_optional_bool(manifest.get("require_informative_donors"))
+
+    formula = str(manifest.get("formula") or "").strip()
+    contrast_var = str(manifest.get("contrast_variable") or "").strip()
+    contrast_test = str(manifest.get("contrast_test") or "").strip()
+    contrast_ref = str(manifest.get("contrast_reference") or "").strip()
+
+    min_samples_per_group = 2
+    min_informative_donors = 3
+    if manifest.get("min_samples_per_group") is not None:
+        try:
+            min_samples_per_group = int(manifest["min_samples_per_group"])
+        except (TypeError, ValueError):
+            pass
+    if manifest.get("min_informative_donors") is not None:
+        try:
+            min_informative_donors = int(manifest["min_informative_donors"])
+        except (TypeError, ValueError):
+            pass
+
+    # Fallback metadata lookup from summary table if manifest is absent
+    ct_total = 0
+    ct_replicated = 0
+    ct_collapsed = 0
+    ct_pseudorep_warn = 0
+    if summary_df is not None and not summary_df.empty:
+        ct_total = int(len(summary_df))
+        row0 = summary_df.iloc[0]
+        if not formula and "formula" in summary_df.columns and pd.notna(row0.get("formula")):
+            formula = str(row0["formula"])
+        if not contrast_var and "contrast_variable" in summary_df.columns and pd.notna(row0.get("contrast_variable")):
+            contrast_var = str(row0["contrast_variable"])
+        if not contrast_test and "contrast_test" in summary_df.columns and pd.notna(row0.get("contrast_test")):
+            contrast_test = str(row0["contrast_test"])
+        if not contrast_ref and "contrast_reference" in summary_df.columns and pd.notna(row0.get("contrast_reference")):
+            contrast_ref = str(row0["contrast_reference"])
+        if "has_replicated_donors" in summary_df.columns:
+            ct_replicated = int(
+                sum(_coerce_optional_bool(v) is True for v in summary_df["has_replicated_donors"])
+            )
+        if "donor_replicates_collapsed" in summary_df.columns:
+            ct_collapsed = int(
+                sum(_coerce_optional_bool(v) is True for v in summary_df["donor_replicates_collapsed"])
+            )
+        if "design_warning" in summary_df.columns:
+            ct_pseudorep_warn = int(
+                summary_df["design_warning"]
+                .fillna("")
+                .astype(str)
+                .str.contains("REPLICATED_DONORS_PSEUDOREPLICATION", regex=False)
+                .sum()
+            )
+        if collapse_applied is None and ct_collapsed > 0:
+            collapse_applied = True
+
+    donor_in_formula = bool(re.search(r"\bdonor\b", formula)) if formula else False
+
+    result = {
+        "collapse_applied": collapse_applied,
+        "drop_singleton_unpaired_donors": drop_singletons,
+        "require_informative_donors": require_informative,
+        "donor_in_formula": donor_in_formula,
+        "formula": formula or None,
+        "contrast_variable": contrast_var or None,
+        "contrast_test": contrast_test or None,
+        "contrast_reference": contrast_ref or None,
+        "min_samples_per_group": min_samples_per_group,
+        "min_informative_donors": min_informative_donors,
+        "has_design": bool(design_df is not None and not design_df.empty),
+        "has_donor_column": False,
+        "has_contrast_column": False,
+        "n_strata": 0,
+        "n_donors": 0,
+        "n_informative_donors": 0,
+        "n_singleton_unpaired_donors": 0,
+        "n_replicated_strata": 0,
+        "n_samples_before": 0,
+        "n_samples_after": 0,
+        "n_samples_effective": 0,
+        "max_replicates_per_stratum": 0,
+        "min_replicates_per_stratum": 0,
+        "level_counts": {},
+        "strata": [],
+        "celltype_stats": {
+            "n_total": ct_total,
+            "n_replicated": ct_replicated,
+            "n_collapsed": ct_collapsed,
+            "n_pseudorep_warning": ct_pseudorep_warn,
+        },
+        "assessment": {
+            "status": "UNKNOWN",
+            "headline": "",
+            "comments": [],
+        },
+    }
+
+    option_text = (
+        "applied (--collapse_donor_replicates)"
+        if collapse_applied is True
+        else (
+            "NOT applied (--no-collapse_donor_replicates)"
+            if collapse_applied is False
+            else "status unknown (run manifest missing)"
+        )
+    )
+
+    if design_df is None or design_df.empty:
+        result["assessment"] = {
+            "status": "CHECK" if ct_pseudorep_warn > 0 else "UNKNOWN",
+            "headline": f"Sample design table unavailable; option {option_text}.",
+            "comments": [
+                "No sample_design.csv was found for this analysis, so per-stratum sample counts before and after --collapse_donor_replicates could not be computed.",
+                (
+                    f"Summary table flags {ct_pseudorep_warn} cell type(s) with REPLICATED_DONORS_PSEUDOREPLICATION."
+                    if ct_pseudorep_warn > 0
+                    else "Re-run with sample_design.csv present alongside the DGE outputs to inspect per-stratum replicate counts."
+                ),
+            ],
+        }
+        return result
+
+    work = design_df.copy()
+    if "sample" in work.columns:
+        work["sample"] = work["sample"].astype(str)
+        work = work.drop_duplicates(subset=["sample"]).copy()
+
+    has_donor = "donor" in work.columns
+    has_contrast = bool(contrast_var) and contrast_var in work.columns
+    result["has_donor_column"] = has_donor
+    result["has_contrast_column"] = has_contrast
+
+    if not has_donor or not has_contrast:
+        missing = []
+        if not has_donor:
+            missing.append("'donor'")
+        if not has_contrast:
+            missing.append(f"'{contrast_var or 'contrast_variable'}'")
+        result["n_samples_before"] = int(len(work))
+        result["n_samples_after"] = int(len(work))
+        result["n_samples_effective"] = int(len(work))
+        result["assessment"] = {
+            "status": "OK" if not has_donor and not donor_in_formula else "UNKNOWN",
+            "headline": f"Per-stratum donor collapse not applicable (missing {', '.join(missing)}); option {option_text}.",
+            "comments": [
+                f"sample_design.csv does not contain {', '.join(missing)}, so (donor, contrast_level) strata could not be tabulated.",
+                (
+                    "Because no 'donor' column is used in this design, --collapse_donor_replicates has no effect on the sample counts."
+                    if not has_donor and not donor_in_formula
+                    else "Ensure both 'donor' and the contrast variable are recorded in sample_design.csv to evaluate within-donor replication."
+                ),
+            ],
+        }
+        return result
+
+    work["_donor"] = work["donor"].fillna("NA").astype(str)
+    work["_level"] = work[contrast_var].fillna("NA").astype(str)
+    if "sample" not in work.columns:
+        work["sample"] = [f"sample_{i + 1}" for i in range(len(work))]
+
+    strata = []
+    level_counts = {}
+    donor_levels = {}
+    donor_totals = {}
+
+    for (donor_id, level_id), grp in work.groupby(["_donor", "_level"], sort=True, observed=True):
+        sample_ids = sorted(grp["sample"].astype(str).tolist())
+        n_before = len(sample_ids)
+        n_after = 1
+        n_effective = n_after if collapse_applied is True else n_before
+        strata.append(
+            {
+                "donor": donor_id,
+                "contrast_level": level_id,
+                "n_before": n_before,
+                "n_after": n_after,
+                "n_effective": n_effective,
+                "delta": n_after - n_before,
+                "has_replicates": n_before > 1,
+                "samples": ", ".join(sample_ids),
+            }
+        )
+        lc = level_counts.setdefault(
+            level_id,
+            {"before": 0, "after": 0, "effective": 0, "n_replicated_strata": 0},
+        )
+        lc["before"] += n_before
+        lc["after"] += n_after
+        lc["effective"] += n_effective
+        if n_before > 1:
+            lc["n_replicated_strata"] += 1
+
+        donor_levels.setdefault(donor_id, set()).add(level_id)
+        donor_totals[donor_id] = donor_totals.get(donor_id, 0) + n_before
+
+    n_strata = len(strata)
+    n_donors = len(donor_totals)
+    expected_levels = {contrast_test, contrast_ref} - {""}
+    if len(expected_levels) == 2:
+        n_informative = sum(1 for lvls in donor_levels.values() if expected_levels.issubset(lvls))
+    else:
+        n_informative = sum(1 for lvls in donor_levels.values() if len(lvls) >= 2)
+    n_singletons = sum(1 for total in donor_totals.values() if total == 1)
+    n_before_total = sum(s["n_before"] for s in strata)
+    n_after_total = sum(s["n_after"] for s in strata)
+    n_effective_total = n_after_total if collapse_applied is True else n_before_total
+    rep_counts = [s["n_before"] for s in strata]
+    n_replicated = sum(1 for c in rep_counts if c > 1)
+    max_rep = max(rep_counts) if rep_counts else 0
+    min_rep = min(rep_counts) if rep_counts else 0
+
+    result.update(
+        {
+            "n_strata": n_strata,
+            "n_donors": n_donors,
+            "n_informative_donors": n_informative,
+            "n_singleton_unpaired_donors": n_singletons,
+            "n_replicated_strata": n_replicated,
+            "n_samples_before": n_before_total,
+            "n_samples_after": n_after_total,
+            "n_samples_effective": n_effective_total,
+            "max_replicates_per_stratum": max_rep,
+            "min_replicates_per_stratum": min_rep,
+            "level_counts": level_counts,
+            "strata": strata,
+        }
+    )
+
+    # Diagnostic commentary inferring whether the resulting counts are likely problematic
+    comments = []
+    status = "OK"
+    n_extra_reps = n_before_total - n_after_total
+    low_group_levels = [
+        f"{lvl} ({cnt['effective']})"
+        for lvl, cnt in sorted(level_counts.items())
+        if cnt["effective"] < min_samples_per_group
+    ]
+
+    if n_replicated == 0:
+        headline = (
+            f"No within-donor replicates detected (1 sample in every stratum). "
+            f"--collapse_donor_replicates is a no-op ({n_before_total} → {n_after_total} samples)."
+        )
+        comments.append(
+            "Every (donor, contrast_level) stratum already contains exactly 1 sample, so the counts before and after collapsing are identical."
+        )
+        comments.append(
+            "Within-donor pseudoreplication is NOT a concern for these counts, regardless of whether --collapse_donor_replicates was enabled."
+        )
+    elif collapse_applied is False:
+        status = "REVIEW"
+        headline = (
+            f"Likely problematic: {n_replicated} of {n_strata} strata have within-donor replicates "
+            f"(+{n_extra_reps} extra sample(s), max {max_rep}/stratum) and --collapse_donor_replicates was NOT applied."
+        )
+        comments.append(
+            f"Because --collapse_donor_replicates was NOT applied, the report treats {n_before_total} samples as independent instead of {n_after_total} donor × {contrast_var} strata."
+        )
+        comments.append(
+            "Fixed-effect GLMs (PyDESeq2 / edgeR) do not account for within-donor correlation, which can underestimate variance and inflate Type I error (false positives)."
+        )
+        if max_rep - min_rep >= 2:
+            comments.append(
+                f"Replicate depth is unbalanced across strata (range {min_rep}–{max_rep} samples/stratum), which gives heavily replicated donors disproportionate weight in the model fit."
+            )
+        if ct_pseudorep_warn > 0:
+            comments.append(
+                f"In the summary table, {ct_pseudorep_warn} of {ct_total} cell type(s) were explicitly flagged with REPLICATED_DONORS_PSEUDOREPLICATION."
+            )
+        comments.append(
+            "Recommendation: consider re-running scripts/DGE_v3.py with --collapse_donor_replicates (or using a mixed-effects model) to eliminate within-donor pseudoreplication."
+        )
+    elif collapse_applied is True:
+        status = "OK"
+        headline = (
+            f"Replicates collapsed ({n_before_total} → {n_after_total} samples across {n_replicated} replicated strata). "
+            "Within-donor pseudoreplication is eliminated."
+        )
+        comments.append(
+            f"Summing replicate samples within each (donor, {contrast_var}) stratum reduced the count from {n_before_total} samples to {n_after_total} independent donor-level strata (removing {n_extra_reps} replicate row(s))."
+        )
+        comments.append(
+            "For pseudoreplication control, the resulting counts are NOT problematic: each donor contributes at most one pseudobulk profile per contrast level."
+        )
+        if max_rep - min_rep >= 2:
+            status = "CHECK"
+            comments.append(
+                f"Note: replicate counts before collapsing were uneven (range {min_rep}–{max_rep} samples/stratum). "
+                "Collapsing produces larger library sizes and lower sampling variance for donors with more pooled replicates; check size factors and dispersion diagnostics."
+            )
+        if n_after_total <= 6:
+            status = "CHECK"
+            comments.append(
+                f"Note: only {n_after_total} total strata remain after collapsing, which limits residual degrees of freedom and statistical power for detecting subtle DE effects."
+            )
+    else:
+        status = "CHECK"
+        headline = (
+            f"{n_replicated} of {n_strata} strata contain within-donor replicates "
+            f"({n_before_total} before vs {n_after_total} after collapse), but run manifest status is unavailable."
+        )
+        comments.append(
+            "Verify whether --collapse_donor_replicates was enabled when DGE_v3.py ran: if it was not applied, the resulting counts risk within-donor pseudoreplication."
+        )
+
+    # Secondary sample-size / pairing checks on effective counts
+    if low_group_levels:
+        status = "REVIEW"
+        comments.append(
+            f"Effective sample count is below --min_samples_per_group ({min_samples_per_group}) in level(s): {', '.join(low_group_levels)}. "
+            "DE testing will be skipped or severely underpowered for these groups."
+        )
+    if (require_informative is True or donor_in_formula) and n_informative < min_informative_donors:
+        if status == "OK":
+            status = "CHECK"
+        comments.append(
+            f"Only {n_informative} informative donor(s) appear in both contrast levels (threshold: {min_informative_donors}); "
+            "donor-blocked models may have low power or skip cell types."
+        )
+    if n_singletons > 0 and donor_in_formula:
+        if drop_singletons is True:
+            comments.append(
+                f"{n_singletons} singleton unpaired donor(s) (1 total sample) are present in sample_design.csv; "
+                "with --drop_singleton_unpaired_donors enabled, DGE_v3.py drops them before fitting (leverage = 1, 0 residual df)."
+            )
+        elif drop_singletons is False:
+            if status == "OK":
+                status = "CHECK"
+            comments.append(
+                f"{n_singletons} singleton unpaired donor(s) (1 total sample) are present with --no-drop_singleton_unpaired_donors; "
+                "under a donor-blocked formula they have leverage = 1 and contribute 0 residual df."
+            )
+
+    result["assessment"] = {
+        "status": status,
+        "headline": headline,
+        "comments": comments,
+    }
+    return result
+
+
 def parse_cell_counts_bundle(
     counts_path,
     design_path=None,
@@ -1558,6 +2126,7 @@ def build_report_payload(args):
     manifests = {}
     inspection_by_analysis = {}
     cell_counts_by_analysis = {}
+    donor_collapse_by_analysis = {}
     comparison_manifest = None
     comparison_tables = {
         "pairwise_lfc": {"columns": [], "rows": []},
@@ -1650,7 +2219,7 @@ def build_report_payload(args):
                 annotation,
                 summary_df=sub_summary,
                 manifest=m,
-                embed_pngs=args.embed_pngs,
+                max_genes=args.max_genes_per_celltype,
             )
             if insp:
                 inspection_by_analysis[analysis] = insp
@@ -1664,6 +2233,34 @@ def build_report_payload(args):
             manifests,
             summary_df,
         )
+
+        # Build per-analysis donor replicate collapse summary (independent of counts CSV)
+        manifest_designs = (
+            comparison_manifest.get("sample_design_files")
+            if isinstance(comparison_manifest, dict) and isinstance(comparison_manifest.get("sample_design_files"), dict)
+            else {}
+        )
+        for analysis in analyses:
+            slug = safe_filename(analysis)
+            design_path = None
+            rel_d = manifest_designs.get(analysis)
+            if rel_d and (comp_dir / rel_d).is_file():
+                design_path = comp_dir / rel_d
+            elif (comp_dir / "cell_counts" / f"{slug}_sample_design.csv").is_file():
+                design_path = comp_dir / "cell_counts" / f"{slug}_sample_design.csv"
+            elif source_dirs.get(analysis) is not None:
+                design_path = find_sample_design_file(source_dirs[analysis], annotation)
+            design_df = _read_sample_design_df(design_path)
+            sub_summary = (
+                summary_df[summary_df["analysis"] == analysis]
+                if not summary_df.empty and "analysis" in summary_df.columns
+                else summary_df
+            )
+            donor_collapse_by_analysis[analysis] = summarize_donor_replicate_collapse(
+                design_df,
+                manifest=manifests.get(analysis),
+                summary_df=sub_summary,
+            )
 
         default_title = (
             f"Comprehensive DGE & GSEA Comparison — "
@@ -1717,19 +2314,26 @@ def build_report_payload(args):
             annotation,
             summary_df=summary_df,
             manifest=manifest,
-            embed_pngs=args.embed_pngs,
+            max_genes=args.max_genes_per_celltype,
         )
         if insp:
             inspection_by_analysis[analysis_name] = insp
 
+        design_path_single = find_sample_design_file(dge_dir, annotation)
         counts_bundle = parse_cell_counts_bundle(
             find_cell_counts_file(dge_dir, annotation, manifest=manifest),
-            design_path=find_sample_design_file(dge_dir, annotation),
+            design_path=design_path_single,
             manifest=manifest,
             summary_df=summary_df,
         )
         if counts_bundle is not None:
             cell_counts_by_analysis[analysis_name] = counts_bundle
+
+        donor_collapse_by_analysis[analysis_name] = summarize_donor_replicate_collapse(
+            _read_sample_design_df(design_path_single),
+            manifest=manifest,
+            summary_df=summary_df,
+        )
 
         default_title = f"Comprehensive DGE & GSEA Explorer — {analysis_name}"
         default_output = (
@@ -1789,6 +2393,7 @@ def build_report_payload(args):
         },
         "manifests": manifests,
         "comparison_manifest": comparison_manifest,
+        "donor_collapse": donor_collapse_by_analysis,
         "summary": dataframe_to_table(summary_df),
         "cell_counts": cell_counts_by_analysis,
         "de": de_by_analysis,
@@ -2191,6 +2796,42 @@ a:hover { text-decoration: underline; }
   color: #36475e;
 }
 .interp-box strong { color: var(--text); }
+.interp-box.status-ok { background: var(--ok-soft); border-left-color: var(--ok); }
+.interp-box.status-check { background: var(--warn-soft); border-left-color: var(--warn); }
+.interp-box.status-review { background: var(--danger-soft); border-left-color: var(--danger); }
+.collapse-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.collapse-metric {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+}
+.collapse-metric-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.collapse-metric-val {
+  font-size: 16px;
+  font-weight: 700;
+  margin-top: 2px;
+  color: var(--text);
+}
+.collapse-metric-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+tr.row-replicated td {
+  background: #fffaf0;
+}
 
 /* Buttons & Badges */
 .btn {
@@ -2402,15 +3043,6 @@ table.data-table th.num { text-align: right; }
 .gene-chip:hover { background: var(--accent); color: #ffffff; }
 .gene-chip.ribo { background: #f3f4f6; color: #64748b; border-color: #d8dee6; }
 
-.diag-img {
-  width: 100%;
-  max-height: 440px;
-  object-fit: contain;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: #ffffff;
-  cursor: zoom-in;
-}
 pre.diag-text {
   background: #0f172a;
   color: #e2e8f0;
@@ -2431,26 +3063,6 @@ pre.diag-text {
   background: var(--surface-alt);
   border: 1px dashed var(--border-strong);
   border-radius: 8px;
-}
-
-/* Lightbox for static diagnostic PNG zoom */
-#lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 9998;
-  display: none;
-  background: rgba(15, 23, 42, 0.85);
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  cursor: zoom-out;
-}
-#lightbox img {
-  max-width: 94vw;
-  max-height: 92vh;
-  background: #ffffff;
-  border-radius: 8px;
-  padding: 8px;
 }
 """
 
@@ -2658,6 +3270,21 @@ def build_html_body(meta):
           <strong>Interpretation:</strong> Counts are summed across all gene-set collections tested for each cell type at the active GSEA FDR threshold. Pathway enrichment can detect coordinated subtle shifts even in cell types with few individual FDR-significant DE genes, though redundant gene sets across libraries inflate raw counts.
         </div>
       </div>
+    </div>
+
+    <div class="card" id="ov-donor-collapse-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Donor Replicate Collapsing (<code>--collapse_donor_replicates</code>)</h3>
+          <p class="card-subtitle" id="ov-dc-subtitle">Per-stratum sample counts before and after collapsing within-donor replicates (shown regardless of whether the option was selected).</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="status-pill pill-neutral" id="ov-dc-option-pill">OPTION</span>
+          <span class="status-pill pill-neutral" id="ov-dc-status-pill">STATUS</span>
+          <button type="button" class="btn btn-sm" id="btn-export-ov-dc-csv">Export CSV</button>
+        </div>
+      </div>
+      <div id="ov-dc-body"></div>
     </div>
 
     <div class="card">
@@ -3517,30 +4144,43 @@ def build_html_body(meta):
         </div>
       </div>
 
-      <div class="grid-2" id="diag-png-grid">
+      <div class="grid-2" id="diag-model-grid">
         <div class="card" id="diag-disp-card">
           <div class="card-header">
             <div>
-              <h3 class="card-title">Dispersion / BCV Fit</h3>
-              <p class="card-subtitle">Click image to zoom</p>
+              <h3 class="card-title">Interactive Dispersion / BCV Fit</h3>
+              <p class="card-subtitle" id="diag-disp-sub">Hover over points or trend curve for metrics; click a gene to open in DE tab</p>
             </div>
+            <button type="button" class="btn btn-sm" id="btn-export-disp-png">Download PNG</button>
           </div>
-          <div id="diag-disp-body"></div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:8px;">
+            <input type="text" id="diag-disp-search" placeholder="Highlight gene (comma-separated)..." style="max-width:240px;padding:4px 8px;font-size:12px;">
+            <label class="check-row" id="diag-disp-gw-wrap" style="font-size:12px;"><input type="checkbox" id="diag-disp-show-gw" checked> Show gene-wise points</label>
+          </div>
+          <div id="diag-disp-empty" class="empty-state" style="display:none;"></div>
+          <div id="diag-disp-wrap" class="plot-wrap">
+            <div class="canvas-wrap"><canvas id="diag-disp-canvas"></canvas></div>
+            <div class="legend-bar" id="diag-disp-legend"></div>
+          </div>
           <div class="interp-box">
-            <strong>Interpretation:</strong> For PyDESeq2, final (blue) dispersions should shrink smoothly toward the red trend curve across mean counts, with only a modest fraction of high-variance outliers kept unshrunk. For edgeR, the tagwise BCV points should track the trended BCV smoothly; typical pseudobulk BCV ranges around <code>0.1–0.4</code>.
+            <strong>Interpretation:</strong> For PyDESeq2, final (blue) dispersions should shrink smoothly from gene-wise (grey) estimates toward the red fitted trend curve across mean counts, with only a modest fraction of high-variance outliers (amber ring) kept unshrunk. For edgeR, tagwise BCV points (blue) should track the red trended BCV curve smoothly around the dashed common BCV line; typical pseudobulk BCV ranges around <code>0.1–0.4</code>. Hover over any gene or the red trend curve for detailed fit metrics and linked DE statistics; click a gene to inspect it in the DE tab.
           </div>
         </div>
 
         <div class="card" id="diag-cooks-card">
           <div class="card-header">
             <div>
-              <h3 class="card-title">Cook's Distance by Sample</h3>
-              <p class="card-subtitle">PyDESeq2 sample influence diagnostic (click image to zoom)</p>
+              <h3 class="card-title">Interactive Cook's Distance by Sample</h3>
+              <p class="card-subtitle" id="diag-cooks-sub">PyDESeq2 sample influence diagnostic — hover over samples for quantiles &amp; top genes</p>
             </div>
+            <button type="button" class="btn btn-sm" id="btn-export-cooks-svg">Download SVG</button>
           </div>
-          <div id="diag-cooks-body"></div>
+          <div class="plot-wrap">
+            <div id="diag-cooks-plot" class="svg-container"></div>
+            <div class="legend-bar" id="diag-cooks-legend"></div>
+          </div>
           <div class="interp-box">
-            <strong>Interpretation:</strong> Cook's distance measures how strongly each sample pulls fitted gene-level coefficients. Samples with markedly elevated medians or 99th percentiles relative to peers may represent biological outliers or sample-prep artifacts that disproportionately drive DE calls. (Not applicable to edgeR quasi-likelihood runs.)
+            <strong>Interpretation:</strong> Cook's distance measures how strongly each sample pulls fitted gene-level coefficients. Samples with markedly elevated medians, Q99 diamonds, or <code>D &gt; 1</code> / <code>D &gt; 5</code> gene counts relative to peers may represent biological outliers or sample-prep artifacts that disproportionately drive DE calls. Hover over any sample column to inspect exact quantiles and top influential genes. (Not applicable to edgeR quasi-likelihood runs.)
           </div>
         </div>
       </div>
@@ -3573,7 +4213,6 @@ def build_html_body(meta):
 </main>
 
 <div id="tooltip"></div>
-<div id="lightbox"><img id="lightbox-img" alt="Diagnostic zoom"></div>
 """
 
 
@@ -3838,6 +4477,46 @@ def build_javascript():
       if (ticks.length > 20) break;
     }
     return ticks.length ? ticks : [minVal, maxVal];
+  }
+
+  function fmtSig(v, sig = 3) {
+    if (!isFiniteNum(v)) return "—";
+    if (v === 0) return "0";
+    const av = Math.abs(v);
+    if (av < 1e-3 || av >= 1e5) return v.toExponential(Math.max(1, sig - 1));
+    return String(Number(v.toPrecision(sig)));
+  }
+
+  function fmtLogTick(exp) {
+    const val = Math.pow(10, exp);
+    const isInt = Math.abs(exp - Math.round(exp)) < 1e-6;
+    if (isInt) {
+      const e = Math.round(exp);
+      if (e >= 6) return `${Math.pow(10, e - 6)}M`;
+      if (e >= 3) return `${Math.pow(10, e - 3)}k`;
+      if (e >= 0) return String(Math.pow(10, e));
+      if (e >= -3) return val.toFixed(-e);
+      return `1e${e}`;
+    }
+    return fmtSig(val, 2);
+  }
+
+  function log10DecadeTicks(minExp, maxExp) {
+    if (!Number.isFinite(minExp) || !Number.isFinite(maxExp)) return [];
+    const span = maxExp - minExp;
+    const ticks = [];
+    const step = span < 2.2 ? 0.5 : 1;
+    const start = Math.ceil(minExp / step) * step;
+    for (let e = start; e <= maxExp + 1e-6; e += step) {
+      const rounded = Math.round(e * 100) / 100;
+      ticks.push({ exp: rounded, label: fmtLogTick(rounded) });
+      if (ticks.length > 16) break;
+    }
+    if (!ticks.length) {
+      ticks.push({ exp: minExp, label: fmtLogTick(minExp) });
+      ticks.push({ exp: maxExp, label: fmtLogTick(maxExp) });
+    }
+    return ticks;
   }
 
   // Tooltip controls
@@ -4400,7 +5079,184 @@ def build_javascript():
       jumpToGsea(analysis, ctSafe);
     });
 
+    renderDonorCollapseSummary(analysis);
     renderOverviewTable(filtered, analysis);
+  }
+
+  function renderDonorCollapseSummary(analysis) {
+    const optPill = document.getElementById("ov-dc-option-pill");
+    const statusPill = document.getElementById("ov-dc-status-pill");
+    const subEl = document.getElementById("ov-dc-subtitle");
+    const bodyEl = document.getElementById("ov-dc-body");
+    const exportBtn = document.getElementById("btn-export-ov-dc-csv");
+    if (!bodyEl) return;
+
+    const dc = (DATA.donor_collapse || {})[analysis];
+    if (!dc) {
+      optPill.className = "status-pill pill-neutral";
+      optPill.textContent = "STATUS UNKNOWN";
+      statusPill.className = "status-pill pill-neutral";
+      statusPill.textContent = "NO DATA";
+      bodyEl.innerHTML = `<div class="empty-state">No donor-replicate summary metadata was found for analysis <code>${escHtml(analysis)}</code>.</div>`;
+      exportBtn.style.display = "none";
+      return;
+    }
+
+    if (dc.collapse_applied === true) {
+      optPill.className = "status-pill pill-ok";
+      optPill.textContent = "APPLIED: --collapse_donor_replicates";
+    } else if (dc.collapse_applied === false) {
+      optPill.className = "status-pill pill-check";
+      optPill.textContent = "NOT APPLIED: --no-collapse_donor_replicates";
+    } else {
+      optPill.className = "status-pill pill-neutral";
+      optPill.textContent = "OPTION STATUS UNKNOWN";
+    }
+
+    const assess = dc.assessment || {};
+    const st = String(assess.status || "UNKNOWN").toUpperCase();
+    statusPill.className =
+      st === "OK" ? "status-pill pill-ok" :
+      st === "CHECK" ? "status-pill pill-check" :
+      st === "REVIEW" ? "status-pill pill-review" :
+      "status-pill pill-neutral";
+    statusPill.textContent =
+      st === "OK" ? "ASSESSMENT: OK" :
+      st === "CHECK" ? "ASSESSMENT: CHECK" :
+      st === "REVIEW" ? "ASSESSMENT: LIKELY PROBLEMATIC" :
+      "ASSESSMENT: UNKNOWN";
+
+    const cvar = dc.contrast_variable || "contrast_level";
+    subEl.textContent = `Analysis: ${analysis} · Strata defined by (donor, ${cvar}). Counts are shown before and after collapsing whether or not the option was applied.`;
+
+    const boxClass =
+      st === "OK" ? "interp-box status-ok" :
+      st === "CHECK" ? "interp-box status-check" :
+      st === "REVIEW" ? "interp-box status-review" :
+      "interp-box";
+
+    const commentsHtml = (assess.comments || [])
+      .map(c => `<li style="margin:3px 0;">${escHtml(c)}</li>`)
+      .join("");
+
+    const levelParts = Object.entries(dc.level_counts || {})
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([lvl, cnt]) => `<strong>${escHtml(lvl)}</strong>: ${cnt.before} → ${cnt.after} (used: ${cnt.effective})`)
+      .join(" · ");
+
+    const ctStats = dc.celltype_stats || {};
+    const metricsHtml = dc.strata && dc.strata.length ? `
+      <div class="collapse-metrics">
+        <div class="collapse-metric">
+          <div class="collapse-metric-label">Samples Before → After</div>
+          <div class="collapse-metric-val">${dc.n_samples_before} → ${dc.n_samples_after}</div>
+          <div class="collapse-metric-sub">${dc.n_samples_before - dc.n_samples_after} replicate sample(s) pooled if applied</div>
+        </div>
+        <div class="collapse-metric">
+          <div class="collapse-metric-label">Effective Samples Used</div>
+          <div class="collapse-metric-val">${dc.n_samples_effective}</div>
+          <div class="collapse-metric-sub">${dc.collapse_applied === true ? "Collapsed counts active in report" : dc.collapse_applied === false ? "Uncollapsed counts active in report" : "Manifest status unavailable"}</div>
+        </div>
+        <div class="collapse-metric">
+          <div class="collapse-metric-label">Replicated Strata</div>
+          <div class="collapse-metric-val">${dc.n_replicated_strata} <span style="font-size:12.5px;font-weight:500;color:var(--text-muted);">/ ${dc.n_strata}</span></div>
+          <div class="collapse-metric-sub">Range: ${dc.min_replicates_per_stratum}–${dc.max_replicates_per_stratum} samples/stratum</div>
+        </div>
+        <div class="collapse-metric">
+          <div class="collapse-metric-label">Donors (Informative)</div>
+          <div class="collapse-metric-val">${dc.n_donors} <span style="font-size:12.5px;font-weight:500;color:var(--text-muted);">(${dc.n_informative_donors} paired)</span></div>
+          <div class="collapse-metric-sub">${dc.n_singleton_unpaired_donors} singleton unpaired donor(s)</div>
+        </div>
+        ${ctStats.n_total ? `
+        <div class="collapse-metric">
+          <div class="collapse-metric-label">Cell-Type Summary</div>
+          <div class="collapse-metric-val">${ctStats.n_replicated} <span style="font-size:12.5px;font-weight:500;color:var(--text-muted);">/ ${ctStats.n_total} replicated</span></div>
+          <div class="collapse-metric-sub">${ctStats.n_collapsed} collapsed · ${ctStats.n_pseudorep_warning} pseudorep flag(s)</div>
+        </div>` : ""}
+      </div>
+      ${levelParts ? `<div style="font-size:12.5px;color:var(--text-muted);margin:0 0 10px;">By ${escHtml(cvar)} (before → after): ${levelParts}</div>` : ""}
+    ` : "";
+
+    const commentHtml = `
+      <div class="${boxClass}" style="margin:0 0 12px;">
+        <strong>${escHtml(assess.headline || "Donor replicate collapse summary")}</strong>
+        ${commentsHtml ? `<ul style="margin:6px 0 0 18px;padding:0;">${commentsHtml}</ul>` : ""}
+      </div>
+    `;
+
+    let tableHtml = "";
+    const strata = dc.strata || [];
+    if (strata.length) {
+      exportBtn.style.display = "inline-block";
+      exportBtn.onclick = () => {
+        exportCsv(
+          strata.map(r => ({
+            donor: r.donor,
+            contrast_level: r.contrast_level,
+            samples_before: r.n_before,
+            samples_after_collapse: r.n_after,
+            effective_samples_used: r.n_effective,
+            delta: r.delta,
+            has_replicates: r.has_replicates,
+            collapse_applied: dc.collapse_applied,
+            samples: r.samples
+          })),
+          ["donor", "contrast_level", "samples_before", "samples_after_collapse", "effective_samples_used", "delta", "has_replicates", "collapse_applied", "samples"],
+          `donor_collapse_strata_${analysis}.csv`
+        );
+      };
+
+      const rowsHtml = strata.map(r => {
+        const cls = r.has_replicates ? ` class="row-replicated"` : "";
+        const stBadge = r.has_replicates
+          ? (dc.collapse_applied === true
+              ? `<span class="status-pill pill-ok">Collapsed (${r.n_before}→1)</span>`
+              : dc.collapse_applied === false
+                ? `<span class="status-pill pill-review">Uncollapsed (${r.n_before} reps)</span>`
+                : `<span class="status-pill pill-check">Replicated (${r.n_before})</span>`)
+          : `<span class="status-pill pill-neutral">Single (1)</span>`;
+        return `<tr${cls}>
+          <td><strong>${escHtml(r.donor)}</strong></td>
+          <td>${escHtml(r.contrast_level)}</td>
+          <td class="num">${r.n_before}</td>
+          <td class="num">${r.n_after}</td>
+          <td class="num"><strong>${r.n_effective}</strong></td>
+          <td class="num">${r.delta === 0 ? "0" : escHtml(String(r.delta))}</td>
+          <td>${stBadge}</td>
+          <td style="font-family:var(--mono);font-size:11.5px;color:var(--text-muted);">${escHtml(r.samples)}</td>
+        </tr>`;
+      }).join("");
+
+      const openAttr = strata.length <= 30 ? " open" : "";
+      tableHtml = `
+        <details${openAttr}>
+          <summary style="cursor:pointer;font-weight:600;font-size:13px;margin-bottom:8px;">
+            Per-Stratum Sample Counts Table (${strata.length} strata · ${dc.n_replicated_strata} with replicates)
+          </summary>
+          <div class="table-scroll" style="max-height:320px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Donor</th>
+                  <th>${escHtml(cvar)}</th>
+                  <th class="num">Before Collapse</th>
+                  <th class="num">After Collapse</th>
+                  <th class="num">Used in Report</th>
+                  <th class="num">Δ</th>
+                  <th>Stratum Status</th>
+                  <th>Sample IDs</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        </details>
+      `;
+    } else {
+      exportBtn.style.display = "none";
+    }
+
+    bodyEl.innerHTML = metricsHtml + commentHtml + tableHtml;
   }
 
   function renderDivergingBarSvg(containerId, rows, downFn, upFn, unitLabel, onClickCt) {
@@ -6446,6 +7302,8 @@ def build_javascript():
     });
     document.getElementById("diag-pca-color").addEventListener("change", renderDiagnosticsTab);
     document.getElementById("diag-pca-labels").addEventListener("change", renderDiagnosticsTab);
+    document.getElementById("diag-disp-search").addEventListener("input", renderDiagnosticsTab);
+    document.getElementById("diag-disp-show-gw").addEventListener("change", renderDiagnosticsTab);
 
     document.getElementById("btn-export-pca-svg").addEventListener("click", () => {
       exportSvg("diag-pca-plot", `pca_${document.getElementById("diag-analysis").value}_${document.getElementById("diag-celltype").value}.svg`);
@@ -6455,6 +7313,12 @@ def build_javascript():
     });
     document.getElementById("btn-export-lib-svg").addEventListener("click", () => {
       exportSvg("diag-lib-plot", `library_size_${document.getElementById("diag-analysis").value}_${document.getElementById("diag-celltype").value}.svg`);
+    });
+    document.getElementById("btn-export-disp-png").addEventListener("click", () => {
+      exportCanvasPng("diag-disp-canvas", `dispersion_${document.getElementById("diag-analysis").value}_${document.getElementById("diag-celltype").value}.png`);
+    });
+    document.getElementById("btn-export-cooks-svg").addEventListener("click", () => {
+      exportSvg("diag-cooks-plot", `cooks_${document.getElementById("diag-analysis").value}_${document.getElementById("diag-celltype").value}.svg`);
     });
     document.getElementById("btn-copy-diag").addEventListener("click", () => {
       const txt = document.getElementById("diag-txt").textContent || "";
@@ -6477,7 +7341,8 @@ def build_javascript():
     renderPcaSvg(entry.pca);
     renderSampleCorrSvg(entry.corr);
     renderLibrarySizeSvg(entry.sample_qc, entry.pca && entry.pca.contrast_variable);
-    renderDiagPngs(entry.images);
+    renderDispersionCanvas(entry.dispersion, a, ct);
+    renderCooksSvg(entry.cooks, entry.sample_qc, entry.pca && entry.pca.contrast_variable);
     renderSampleQcTable(entry.sample_qc, a, ct);
     document.getElementById("diag-txt").textContent = entry.diagnostics || "No diagnostics.txt recorded for this cell type.";
   }
@@ -6721,25 +7586,770 @@ def build_javascript():
     });
   }
 
-  function renderDiagPngs(images) {
-    const dispBody = document.getElementById("diag-disp-body");
-    const cooksBody = document.getElementById("diag-cooks-body");
-    if (images && images.dispersion) {
-      dispBody.innerHTML = `<img src="${images.dispersion}" class="diag-img" alt="Dispersion / BCV plot">`;
-    } else {
-      dispBody.innerHTML = `<div class="empty-state">dispersion.png was not found or PNG embedding was disabled (--no-embed_pngs).</div>`;
+  function renderDispersionCanvas(dispObj, analysis, cellSafe) {
+    const emptyEl = document.getElementById("diag-disp-empty");
+    const wrapEl = document.getElementById("diag-disp-wrap");
+    const legEl = document.getElementById("diag-disp-legend");
+    const subEl = document.getElementById("diag-disp-sub");
+    const gwWrap = document.getElementById("diag-disp-gw-wrap");
+    const canvas = document.getElementById("diag-disp-canvas");
+
+    if (!dispObj || !dispObj.rows || !dispObj.rows.length) {
+      wrapEl.style.display = "none";
+      gwWrap.style.display = "none";
+      emptyEl.style.display = "block";
+      emptyEl.textContent = "dispersion.csv was not found for this cell type. Re-run scripts/DGE_v3.py to generate interactive dispersion/BCV data.";
+      legEl.innerHTML = "";
+      subEl.textContent = "No interactive dispersion data available";
+      canvasRegistry["diag-disp-canvas"] = null;
+      return;
     }
-    if (images && images.cooks) {
-      cooksBody.innerHTML = `<img src="${images.cooks}" class="diag-img" alt="Cook's distance plot">`;
-    } else {
-      cooksBody.innerHTML = `<div class="empty-state">cooks_by_sample.png not available (PyDESeq2-only diagnostic or --no-embed_pngs).</div>`;
+
+    wrapEl.style.display = "";
+    emptyEl.style.display = "none";
+
+    const method = dispObj.method || "pydeseq2";
+    const rows = unpackTable(dispObj);
+    const searchTerms = parseSearchTerms(document.getElementById("diag-disp-search").value);
+    const showGw = document.getElementById("diag-disp-show-gw").checked;
+
+    // Cross-link DE statistics by gene symbol so hover shows live log2FC & FDR
+    const deByGene = {};
+    for (const d of getDeRows(analysis, cellSafe)) {
+      if (d && d.gene !== undefined && d.gene !== null) deByGene[String(d.gene)] = d;
     }
-    document.querySelectorAll(".diag-img").forEach(img => {
-      img.addEventListener("click", () => {
-        const lb = document.getElementById("lightbox");
-        document.getElementById("lightbox-img").src = img.src;
-        lb.style.display = "flex";
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(320, rect.width || 600);
+    const cssH = Math.max(300, rect.height || 390);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const pad = { top: 20, right: 24, bottom: 48, left: 66 };
+    const plotW = cssW - pad.left - pad.right;
+    const plotH = cssH - pad.top - pad.bottom;
+
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+    const trendPts = [];
+    const hitPts = [];
+    const gwPts = [];
+    const mainPts = [];
+    let outlierCount = 0;
+
+    if (method === "edger") {
+      gwWrap.style.display = "none";
+      const commonBcv = isFiniteNum(dispObj.common_bcv) && dispObj.common_bcv > 0 ? dispObj.common_bcv : null;
+      const bcvVals = [];
+
+      for (const r of rows) {
+        if (!isFiniteNum(r.ave_log_cpm)) continue;
+        const x = r.ave_log_cpm;
+        if (x < xMin) xMin = x;
+        if (x > xMax) xMax = x;
+
+        const hasTag = isFiniteNum(r.tagwise_dispersion) && r.tagwise_dispersion > 0;
+        const hasTrend = isFiniteNum(r.trended_dispersion) && r.trended_dispersion > 0;
+        if (hasTag) {
+          const bcv = Math.sqrt(r.tagwise_dispersion);
+          const ly = Math.log10(bcv);
+          if (ly < yMin) yMin = ly;
+          if (ly > yMax) yMax = ly;
+          bcvVals.push(bcv);
+          const isOut = Boolean(r.is_outlier || r.ql_outlier);
+          if (isOut) outlierCount++;
+          const isMatch = matchesSearch(r.gene, searchTerms);
+          mainPts.push({ x, ly, bcv, isOut, isMatch, raw: r });
+        }
+        if (hasTrend) {
+          const tBcv = Math.sqrt(r.trended_dispersion);
+          const tLy = Math.log10(tBcv);
+          if (tLy < yMin) yMin = tLy;
+          if (tLy > yMax) yMax = tLy;
+          trendPts.push({ x, ly: tLy, val: tBcv, disp: r.trended_dispersion });
+        }
+      }
+      if (commonBcv !== null) {
+        const cLy = Math.log10(commonBcv);
+        if (cLy < yMin) yMin = cLy;
+        if (cLy > yMax) yMax = cLy;
+      }
+
+      if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) {
+        wrapEl.style.display = "none";
+        emptyEl.style.display = "block";
+        emptyEl.textContent = "No valid positive edgeR BCV estimates available.";
+        return;
+      }
+
+      const xPad = ((xMax - xMin) || 1) * 0.05;
+      const yPad = ((yMax - yMin) || 0.5) * 0.08;
+      xMin -= xPad; xMax += xPad;
+      yMin -= yPad; yMax += yPad;
+      const sx = x => pad.left + ((x - xMin) / (xMax - xMin)) * plotW;
+      const sy = ly => pad.top + plotH - ((ly - yMin) / (yMax - yMin)) * plotH;
+
+      const xTicks = niceTicks(xMin, xMax, 6);
+      const yTicks = log10DecadeTicks(yMin, yMax);
+
+      ctx.strokeStyle = COLORS.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const xt of xTicks) {
+        const px = sx(xt);
+        ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH);
+      }
+      for (const yt of yTicks) {
+        const py = sy(yt.exp);
+        ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py);
+      }
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, pad.top, plotW, plotH);
+      ctx.clip();
+
+      // 1. Tagwise BCV points
+      ctx.fillStyle = "#1f77b4";
+      ctx.globalAlpha = 0.38;
+      for (const p of mainPts) {
+        if (p.isOut || p.isMatch) continue;
+        const px = sx(p.x), py = sy(p.ly);
+        ctx.beginPath(); ctx.arc(px, py, 2.3, 0, Math.PI * 2); ctx.fill();
+        hitPts.push({ px, py, z: 1, raw: p.raw, isMatch: false });
+      }
+      // 2. Outliers (amber ring)
+      ctx.globalAlpha = 0.9;
+      for (const p of mainPts) {
+        if (!p.isOut || p.isMatch) continue;
+        const px = sx(p.x), py = sy(p.ly);
+        ctx.fillStyle = "#1f77b4";
+        ctx.beginPath(); ctx.arc(px, py, 3.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#d97706";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(px, py, 3.4, 0, Math.PI * 2); ctx.stroke();
+        hitPts.push({ px, py, z: 3, raw: p.raw, isMatch: false });
+      }
+      // 3. Common BCV dashed line
+      if (commonBcv !== null) {
+        const py = sy(Math.log10(commonBcv));
+        ctx.save();
+        ctx.strokeStyle = "#333333";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py); ctx.stroke();
+        ctx.restore();
+      }
+      // 4. Red Trended BCV curve
+      trendPts.sort((a, b) => a.x - b.x);
+      const trendScreen = trendPts.map(tp => ({ px: sx(tp.x), py: sy(tp.ly), x: tp.x, val: tp.val, disp: tp.disp }));
+      if (trendScreen.length > 1) {
+        ctx.globalAlpha = 1.0;
+        ctx.strokeStyle = "#d62728";
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(trendScreen[0].px, trendScreen[0].py);
+        for (let i = 1; i < trendScreen.length; i++) ctx.lineTo(trendScreen[i].px, trendScreen[i].py);
+        ctx.stroke();
+      }
+      // 5. Search-highlighted gene gold rings + pill labels
+      ctx.globalAlpha = 1.0;
+      for (const p of mainPts) {
+        if (!p.isMatch) continue;
+        const px = sx(p.x), py = sy(p.ly);
+        ctx.fillStyle = "#1f77b4";
+        ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(px, py, 6.2, 0, Math.PI * 2); ctx.stroke();
+        ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        const lbl = String(p.raw.gene || "");
+        const tw = ctx.measureText(lbl).width + 6;
+        const lx = px + tw + 10 > pad.left + plotW ? px - tw - 8 : px + 8;
+        const ly = Math.max(pad.top + 8, Math.min(pad.top + plotH - 8, py - 6));
+        ctx.fillStyle = "rgba(255, 248, 225, 0.94)";
+        ctx.fillRect(lx - 2, ly - 7, tw, 14);
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx - 2, ly - 7, tw, 14);
+        ctx.fillStyle = COLORS.text;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, lx + 1, ly);
+        hitPts.push({ px, py, z: 5, raw: p.raw, isMatch: true });
+      }
+      ctx.restore();
+
+      // Frame, ticks, and axis labels
+      ctx.strokeStyle = COLORS.axis;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+      ctx.fillStyle = COLORS.muted;
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      for (const xt of xTicks) ctx.fillText(String(xt), sx(xt), pad.top + plotH + 6);
+      ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      for (const yt of yTicks) ctx.fillText(yt.label, pad.left - 7, sy(yt.exp));
+      ctx.fillStyle = COLORS.text;
+      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      ctx.fillText("Average logCPM", pad.left + plotW / 2, cssH - 6);
+      ctx.save();
+      ctx.translate(16, pad.top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText("Biological coefficient of variation (BCV)", 0, 0);
+      ctx.restore();
+
+      // Median BCV for subtitle
+      bcvVals.sort((a, b) => a - b);
+      const medBcv = bcvVals.length ? bcvVals[Math.floor(bcvVals.length / 2)] : NaN;
+      subEl.textContent = `edgeR · ${mainPts.length.toLocaleString()} genes${commonBcv !== null ? ` · Common BCV = ${commonBcv.toFixed(3)}` : ""}${Number.isFinite(medBcv) ? ` · Median BCV = ${medBcv.toFixed(3)}` : ""} · ${outlierCount} outlier(s)`;
+
+      let legHtml = `<span class="legend-item"><span class="legend-swatch" style="background:#1f77b4;"></span>Tagwise BCV</span>`;
+      if (trendScreen.length > 1) legHtml += `<span class="legend-item"><span style="display:inline-block;width:16px;height:3px;background:#d62728;vertical-align:middle;"></span>Trended BCV</span>`;
+      if (commonBcv !== null) legHtml += `<span class="legend-item"><span style="display:inline-block;width:16px;border-top:2px dashed #333333;vertical-align:middle;"></span>Common BCV (${commonBcv.toFixed(3)})</span>`;
+      if (outlierCount > 0) legHtml += `<span class="legend-item"><span class="legend-swatch" style="background:#1f77b4;border:2px solid #d97706;"></span>Outlier / QL outlier</span>`;
+      legEl.innerHTML = legHtml;
+
+      canvasRegistry["diag-disp-canvas"] = {
+        method: "edger",
+        pts: hitPts.sort((a, b) => a.z - b.z),
+        trendScreen,
+        commonBcv,
+        deByGene,
+        analysis,
+        cellSafe
+      };
+    } else {
+      // PyDESeq2 branch (log-log)
+      gwWrap.style.display = "";
+      for (const r of rows) {
+        if (!isFiniteNum(r.mean_count) || r.mean_count <= 0) continue;
+        const lx = Math.log10(r.mean_count);
+        if (lx < xMin) xMin = lx;
+        if (lx > xMax) xMax = lx;
+
+        const hasGw = isFiniteNum(r.genewise_dispersion) && r.genewise_dispersion > 0;
+        const hasFit = isFiniteNum(r.fitted_dispersion) && r.fitted_dispersion > 0;
+        const hasFin = isFiniteNum(r.final_dispersion) && r.final_dispersion > 0;
+        const isOut = Boolean(r.is_outlier);
+        const isMatch = matchesSearch(r.gene, searchTerms);
+
+        if (showGw && hasGw) {
+          const ly = Math.log10(r.genewise_dispersion);
+          if (ly < yMin) yMin = ly;
+          if (ly > yMax) yMax = ly;
+          gwPts.push({ lx, ly, raw: r });
+        }
+        if (hasFin) {
+          const ly = Math.log10(r.final_dispersion);
+          if (ly < yMin) yMin = ly;
+          if (ly > yMax) yMax = ly;
+          if (isOut) outlierCount++;
+          mainPts.push({ lx, ly, isOut, isMatch, raw: r });
+        } else if (hasGw) {
+          if (isOut) outlierCount++;
+          mainPts.push({ lx, ly: Math.log10(r.genewise_dispersion), isOut, isMatch, raw: r, gwOnly: true });
+        }
+        if (hasFit) {
+          const tLy = Math.log10(r.fitted_dispersion);
+          if (tLy < yMin) yMin = tLy;
+          if (tLy > yMax) yMax = tLy;
+          trendPts.push({ x: r.mean_count, lx, ly: tLy, disp: r.fitted_dispersion });
+        }
+      }
+
+      if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) {
+        wrapEl.style.display = "none";
+        emptyEl.style.display = "block";
+        emptyEl.textContent = "No valid positive PyDESeq2 dispersion estimates available.";
+        return;
+      }
+
+      const xPad = ((xMax - xMin) || 1) * 0.05;
+      const yPad = ((yMax - yMin) || 1) * 0.08;
+      xMin -= xPad; xMax += xPad;
+      yMin -= yPad; yMax += yPad;
+      const sx = lx => pad.left + ((lx - xMin) / (xMax - xMin)) * plotW;
+      const sy = ly => pad.top + plotH - ((ly - yMin) / (yMax - yMin)) * plotH;
+
+      const xTicks = log10DecadeTicks(xMin, xMax);
+      const yTicks = log10DecadeTicks(yMin, yMax);
+
+      ctx.strokeStyle = COLORS.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const xt of xTicks) {
+        const px = sx(xt.exp);
+        ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH);
+      }
+      for (const yt of yTicks) {
+        const py = sy(yt.exp);
+        ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py);
+      }
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, pad.top, plotW, plotH);
+      ctx.clip();
+
+      // 1. Gene-wise scatter (grey)
+      if (showGw) {
+        ctx.fillStyle = "#4d4d4d";
+        ctx.globalAlpha = 0.24;
+        for (const p of gwPts) {
+          const px = sx(p.lx), py = sy(p.ly);
+          ctx.beginPath(); ctx.arc(px, py, 2.0, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      // 2. Final MAP scatter (blue)
+      ctx.fillStyle = "#1f77b4";
+      ctx.globalAlpha = 0.4;
+      for (const p of mainPts) {
+        if (p.gwOnly || p.isOut || p.isMatch) continue;
+        const px = sx(p.lx), py = sy(p.ly);
+        ctx.beginPath(); ctx.arc(px, py, 2.3, 0, Math.PI * 2); ctx.fill();
+        hitPts.push({ px, py, z: 2, raw: p.raw, isMatch: false });
+      }
+      // 3. Dispersion outliers (blue fill + amber ring)
+      ctx.globalAlpha = 0.9;
+      for (const p of mainPts) {
+        if (!p.isOut || p.isMatch) continue;
+        const px = sx(p.lx), py = sy(p.ly);
+        ctx.fillStyle = "#1f77b4";
+        ctx.beginPath(); ctx.arc(px, py, 3.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#d97706";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(px, py, 3.4, 0, Math.PI * 2); ctx.stroke();
+        hitPts.push({ px, py, z: 3, raw: p.raw, isMatch: false });
+      }
+      // 4. Red fitted trend curve
+      trendPts.sort((a, b) => a.x - b.x);
+      const trendScreen = trendPts.map(tp => ({ px: sx(tp.lx), py: sy(tp.ly), x: tp.x, disp: tp.disp, val: Math.sqrt(tp.disp) }));
+      if (trendScreen.length > 1) {
+        ctx.globalAlpha = 1.0;
+        ctx.strokeStyle = "#d62728";
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(trendScreen[0].px, trendScreen[0].py);
+        for (let i = 1; i < trendScreen.length; i++) ctx.lineTo(trendScreen[i].px, trendScreen[i].py);
+        ctx.stroke();
+      }
+      // 5. Search-highlighted gene gold rings + pill labels
+      ctx.globalAlpha = 1.0;
+      for (const p of mainPts) {
+        if (!p.isMatch) continue;
+        const px = sx(p.lx), py = sy(p.ly);
+        ctx.fillStyle = "#1f77b4";
+        ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.arc(px, py, 6.2, 0, Math.PI * 2); ctx.stroke();
+        ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        const lbl = String(p.raw.gene || "");
+        const tw = ctx.measureText(lbl).width + 6;
+        const lx = px + tw + 10 > pad.left + plotW ? px - tw - 8 : px + 8;
+        const ly = Math.max(pad.top + 8, Math.min(pad.top + plotH - 8, py - 6));
+        ctx.fillStyle = "rgba(255, 248, 225, 0.94)";
+        ctx.fillRect(lx - 2, ly - 7, tw, 14);
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx - 2, ly - 7, tw, 14);
+        ctx.fillStyle = COLORS.text;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, lx + 1, ly);
+        hitPts.push({ px, py, z: 5, raw: p.raw, isMatch: true });
+      }
+      ctx.restore();
+
+      // Frame, ticks, and axis labels
+      ctx.strokeStyle = COLORS.axis;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+      ctx.fillStyle = COLORS.muted;
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      for (const xt of xTicks) ctx.fillText(xt.label, sx(xt.exp), pad.top + plotH + 6);
+      ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      for (const yt of yTicks) ctx.fillText(yt.label, pad.left - 7, sy(yt.exp));
+      ctx.fillStyle = COLORS.text;
+      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      ctx.fillText("Mean normalized count", pad.left + plotW / 2, cssH - 6);
+      ctx.save();
+      ctx.translate(16, pad.top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.fillText("Dispersion", 0, 0);
+      ctx.restore();
+
+      subEl.textContent = `PyDESeq2 · ${rows.length.toLocaleString()} genes · ${outlierCount} dispersion outlier(s) · Hover for metrics, click to open in DE`;
+      let legHtml = "";
+      if (showGw) legHtml += `<span class="legend-item"><span class="legend-swatch" style="background:#4d4d4d;"></span>Gene-wise</span>`;
+      legHtml += `<span class="legend-item"><span class="legend-swatch" style="background:#1f77b4;"></span>Final (MAP)</span>`;
+      if (trendScreen.length > 1) legHtml += `<span class="legend-item"><span style="display:inline-block;width:16px;height:3px;background:#d62728;vertical-align:middle;"></span>Fitted trend</span>`;
+      if (outlierCount > 0) legHtml += `<span class="legend-item"><span class="legend-swatch" style="background:#1f77b4;border:2px solid #d97706;"></span>Dispersion outlier</span>`;
+      legEl.innerHTML = legHtml;
+
+      canvasRegistry["diag-disp-canvas"] = {
+        method: "pydeseq2",
+        pts: hitPts.sort((a, b) => a.z - b.z),
+        trendScreen,
+        deByGene,
+        analysis,
+        cellSafe
+      };
+    }
+
+    // Bind hover & click listeners once
+    if (!canvas.dataset.bound) {
+      canvas.dataset.bound = "1";
+      canvas.addEventListener("mousemove", evt => {
+        const reg = canvasRegistry["diag-disp-canvas"];
+        if (!reg) { hideTooltip(); return; }
+        const r = canvas.getBoundingClientRect();
+        const mx = evt.clientX - r.left;
+        const my = evt.clientY - r.top;
+
+        // 1. Check nearest gene point (within 10px)
+        let best = null, bestD2 = 100;
+        for (let i = reg.pts.length - 1; i >= 0; i--) {
+          const pt = reg.pts[i];
+          const dx = pt.px - mx, dy = pt.py - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; best = pt; }
+        }
+        if (best) {
+          const g = best.raw;
+          const geneName = String(g.gene || "Gene");
+          const de = reg.deByGene[geneName];
+          if (reg.method === "edger") {
+            const flags = [];
+            if (g.is_outlier) flags.push("Outlier");
+            if (g.ql_outlier) flags.push("QL Outlier");
+            const title = flags.length ? `${geneName} [${flags.join(", ")}]` : geneName;
+            const tagBcv = isFiniteNum(g.tagwise_dispersion) && g.tagwise_dispersion > 0 ? Math.sqrt(g.tagwise_dispersion) : null;
+            const trBcv = isFiniteNum(g.trended_dispersion) && g.trended_dispersion > 0 ? Math.sqrt(g.trended_dispersion) : null;
+            const pairs = [
+              ["Average logCPM", fmtNum(g.ave_log_cpm, 3)],
+              ["Tagwise BCV", tagBcv !== null ? `${fmtSig(tagBcv, 3)} (disp=${fmtSig(g.tagwise_dispersion, 3)})` : "—"],
+              ["Trended BCV", trBcv !== null ? `${fmtSig(trBcv, 3)} (disp=${fmtSig(g.trended_dispersion, 3)})` : "—"]
+            ];
+            if (reg.commonBcv !== null) pairs.push(["Common BCV", fmtSig(reg.commonBcv, 3)]);
+            if (tagBcv !== null && trBcv !== null && trBcv > 0) pairs.push(["BCV / Trend ratio", fmtNum(tagBcv / trBcv, 2) + "×"]);
+            if (isFiniteNum(g.ql_dispersion)) pairs.push(["QL posterior disp (s2.post)", fmtSig(g.ql_dispersion, 3)]);
+            if (isFiniteNum(g.ql_df_prior)) pairs.push(["QL prior df", `${fmtNum(g.ql_df_prior, 2)}${g.ql_outlier ? " (down-weighted)" : ""}`]);
+            if (de) {
+              pairs.push(["DE log2FC", fmtNum(de.log2FoldChange, 3)]);
+              pairs.push(["DE FDR", fmtP(de.FDR)]);
+            }
+            pairs.push(["Action", "Click to view in DE tab"]);
+            showTooltip(evt, title, pairs);
+          } else {
+            const title = g.is_outlier ? `${geneName} [Dispersion Outlier]` : geneName;
+            const gwBcv = isFiniteNum(g.genewise_dispersion) && g.genewise_dispersion > 0 ? Math.sqrt(g.genewise_dispersion) : null;
+            const finBcv = isFiniteNum(g.final_dispersion) && g.final_dispersion > 0 ? Math.sqrt(g.final_dispersion) : null;
+            const pairs = [
+              ["Mean normalized count", fmtSig(g.mean_count, 4)],
+              ["Gene-wise dispersion", isFiniteNum(g.genewise_dispersion) ? `${fmtSig(g.genewise_dispersion, 3)}${gwBcv !== null ? ` (BCV=${fmtSig(gwBcv, 2)})` : ""}` : "—"],
+              ["Fitted trend dispersion", fmtSig(g.fitted_dispersion, 3)],
+              ["Final (MAP) dispersion", isFiniteNum(g.final_dispersion) ? `${fmtSig(g.final_dispersion, 3)}${finBcv !== null ? ` (BCV=${fmtSig(finBcv, 2)})` : ""}` : "—"]
+            ];
+            if (isFiniteNum(g.final_dispersion) && isFiniteNum(g.genewise_dispersion) && g.genewise_dispersion > 0) {
+              pairs.push(["Shrinkage (Final / Gene-wise)", fmtNum(g.final_dispersion / g.genewise_dispersion, 2) + "×"]);
+            }
+            if (isFiniteNum(g.final_dispersion) && isFiniteNum(g.fitted_dispersion) && g.fitted_dispersion > 0) {
+              pairs.push(["Ratio to trend (Final / Fitted)", fmtNum(g.final_dispersion / g.fitted_dispersion, 2) + "×"]);
+            }
+            pairs.push(["Dispersion outlier", g.is_outlier ? "Yes (unshrunk)" : "No"]);
+            if (g.map_converged !== undefined && g.map_converged !== null) {
+              pairs.push(["MAP converged", g.map_converged ? "Yes" : "No"]);
+            }
+            if (de) {
+              pairs.push(["DE log2FC", fmtNum(de.log2FoldChange, 3)]);
+              pairs.push(["DE FDR", fmtP(de.FDR)]);
+            }
+            pairs.push(["Action", "Click to view in DE tab"]);
+            showTooltip(evt, title, pairs);
+          }
+          return;
+        }
+
+        // 2. Otherwise check distance to red trend curve (within 8px)
+        const ts = reg.trendScreen || [];
+        let bestSegD = 8, bestTrend = null;
+        for (let i = 0; i < ts.length - 1; i++) {
+          const a = ts[i], b = ts[i + 1];
+          const dx = b.px - a.px, dy = b.py - a.py;
+          const len2 = dx * dx + dy * dy;
+          const t = len2 > 0 ? Math.max(0, Math.min(1, ((mx - a.px) * dx + (my - a.py) * dy) / len2)) : 0;
+          const projX = a.px + t * dx, projY = a.py + t * dy;
+          const d = Math.hypot(mx - projX, my - projY);
+          if (d < bestSegD) {
+            bestSegD = d;
+            bestTrend = {
+              x: a.x + t * (b.x - a.x),
+              val: a.val + t * (b.val - a.val),
+              disp: a.disp + t * (b.disp - a.disp)
+            };
+          }
+        }
+        if (bestTrend) {
+          if (reg.method === "edger") {
+            showTooltip(evt, "Trended BCV Curve", [
+              ["Average logCPM", fmtNum(bestTrend.x, 2)],
+              ["Trended BCV", fmtSig(bestTrend.val, 3)],
+              ["Trended dispersion", fmtSig(bestTrend.disp, 3)]
+            ]);
+          } else {
+            showTooltip(evt, "Fitted Dispersion Trend", [
+              ["Mean count", fmtSig(bestTrend.x, 3)],
+              ["Fitted dispersion", fmtSig(bestTrend.disp, 3)],
+              ["Implied BCV (√disp)", fmtSig(bestTrend.val, 3)]
+            ]);
+          }
+          return;
+        }
+
+        hideTooltip();
       });
+      canvas.addEventListener("mouseleave", hideTooltip);
+      canvas.addEventListener("click", evt => {
+        const reg = canvasRegistry["diag-disp-canvas"];
+        if (!reg || !reg.pts.length) return;
+        const r = canvas.getBoundingClientRect();
+        const mx = evt.clientX - r.left;
+        const my = evt.clientY - r.top;
+        let best = null, bestD2 = 100;
+        for (let i = reg.pts.length - 1; i >= 0; i--) {
+          const pt = reg.pts[i];
+          const dx = pt.px - mx, dy = pt.py - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; best = pt; }
+        }
+        if (best && best.raw && best.raw.gene) {
+          jumpToDe(reg.analysis, reg.cellSafe, String(best.raw.gene));
+        }
+      });
+    }
+  }
+
+  function renderCooksSvg(cooksObj, sqcObj, contrastVar) {
+    const el = document.getElementById("diag-cooks-plot");
+    const legEl = document.getElementById("diag-cooks-legend");
+    const subEl = document.getElementById("diag-cooks-sub");
+
+    const sqcRows = sqcObj && sqcObj.rows ? unpackTable(sqcObj) : [];
+    const sqcBySample = {};
+    for (const r of sqcRows) {
+      if (r.sample !== undefined && r.sample !== null) sqcBySample[String(r.sample)] = r;
+    }
+
+    const grpCol = contrastVar && sqcRows.length && (contrastVar in sqcRows[0]) ? contrastVar : null;
+    const levels = grpCol ? Array.from(new Set(sqcRows.map(r => String(r[grpCol] ?? "NA")))) : [];
+    const colMap = {};
+    levels.forEach((lv, i) => { colMap[lv] = PALETTE[i % PALETTE.length]; });
+    const colorOfSample = sName => {
+      const meta = sqcBySample[String(sName)];
+      if (grpCol && meta) return colMap[String(meta[grpCol] ?? "NA")] || COLORS.down;
+      return COLORS.down;
+    };
+
+    const hasFullCooks = cooksObj && cooksObj.rows && cooksObj.rows.length > 0;
+    let mode = "none";
+    let plotRows = [];
+
+    if (hasFullCooks) {
+      plotRows = unpackTable(cooksObj).filter(r =>
+        (isFiniteNum(r.q25) && r.q25 > 0) || (isFiniteNum(r.median) && r.median > 0) || (isFiniteNum(r.q99) && r.q99 > 0)
+      );
+      if (plotRows.length) mode = "boxplot";
+    }
+    if (mode === "none" && sqcRows.length) {
+      plotRows = sqcRows.filter(r =>
+        (isFiniteNum(r.median_cooks) && r.median_cooks > 0) ||
+        (isFiniteNum(r.cooks_q95) && r.cooks_q95 > 0) ||
+        (isFiniteNum(r.cooks_q99) && r.cooks_q99 > 0) ||
+        (isFiniteNum(r.max_cooks) && r.max_cooks > 0)
+      ).map(r => ({
+        sample: r.sample,
+        median: r.median_cooks,
+        q95: r.cooks_q95,
+        q99: r.cooks_q99,
+        max: r.max_cooks,
+        n_gt_1: r.n_cooks_gt_1,
+        n_gt_5: r.n_cooks_gt_5
+      })).sort((a, b) => (b.q99 || 0) - (a.q99 || 0));
+      if (plotRows.length) mode = "quantiles";
+    }
+
+    if (mode === "none") {
+      el.innerHTML = `<div class="empty-state">Cook's distance is a PyDESeq2-only diagnostic (not applicable to edgeR quasi-likelihood runs).</div>`;
+      legEl.innerHTML = "";
+      subEl.textContent = "Not applicable / no positive Cook's distances";
+      return;
+    }
+
+    const posVals = [];
+    for (const r of plotRows) {
+      for (const k of (mode === "boxplot" ? ["whisker_low", "q25", "median", "q75", "q99", "whisker_high", "max"] : ["median", "q95", "q99", "max"])) {
+        if (isFiniteNum(r[k]) && r[k] > 0) posVals.push(r[k]);
+      }
+    }
+    if (!posVals.length) {
+      el.innerHTML = `<div class="empty-state">No positive finite Cook's distances available.</div>`;
+      legEl.innerHTML = "";
+      return;
+    }
+
+    let yMin = Math.min(...posVals.map(v => Math.log10(v)));
+    let yMax = Math.max(...posVals.map(v => Math.log10(v)));
+    if (yMax < 0.05 && yMax > -1.0) yMax = 0.05; // keep D=1 guide visible when close
+    const yPad = ((yMax - yMin) || 1) * 0.08;
+    yMin -= yPad; yMax += yPad;
+
+    const n = plotRows.length;
+    const colW = Math.max(22, Math.min(54, Math.floor(500 / Math.max(1, n))));
+    const padL = 62, padR = 24, padT = 22, padB = 96;
+    const w = Math.max(460, padL + padR + n * colW);
+    const h = 380;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const sy = val => padT + plotH - ((Math.log10(val) - yMin) / (yMax - yMin)) * plotH;
+    const yTicks = log10DecadeTicks(yMin, yMax);
+
+    let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;">`;
+    svg += `<rect width="${w}" height="${h}" fill="#ffffff"/>`;
+
+    for (const yt of yTicks) {
+      const py = padT + plotH - ((yt.exp - yMin) / (yMax - yMin)) * plotH;
+      svg += `<line x1="${padL}" y1="${py}" x2="${padL + plotW}" y2="${py}" stroke="#edf1f7"/>`;
+      svg += `<text x="${padL - 7}" y="${py + 4}" text-anchor="end" font-size="10.5" fill="#52627a">${escHtml(yt.label)}</text>`;
+    }
+
+    // Threshold guides D = 1 and D = 5 when in range
+    if (0 >= yMin && 0 <= yMax) {
+      const py1 = sy(1);
+      svg += `<line x1="${padL}" y1="${py1}" x2="${padL + plotW}" y2="${py1}" stroke="#d97706" stroke-width="1.2" stroke-dasharray="5 4"/>`;
+      svg += `<text x="${padL + plotW - 4}" y="${py1 - 4}" text-anchor="end" font-size="9.5" fill="#b45309">D = 1</text>`;
+    }
+    const log5 = Math.log10(5);
+    if (log5 >= yMin && log5 <= yMax) {
+      const py5 = sy(5);
+      svg += `<line x1="${padL}" y1="${py5}" x2="${padL + plotW}" y2="${py5}" stroke="#d62728" stroke-width="1.2" stroke-dasharray="5 4"/>`;
+      svg += `<text x="${padL + plotW - 4}" y="${py5 - 4}" text-anchor="end" font-size="9.5" fill="#b91c1c">D = 5</text>`;
+    }
+
+    svg += `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="#94a3b8"/>`;
+    svg += `<text x="16" y="${padT + plotH / 2}" transform="rotate(-90 16 ${padT + plotH / 2})" text-anchor="middle" font-size="12" font-weight="600" fill="#14213d">Cook's distance (log scale)</text>`;
+
+    const boxW = Math.max(8, Math.min(26, colW * 0.56));
+    const stepX = plotW / Math.max(1, n);
+    plotRows.forEach((r, i) => {
+      const cx = padL + stepX * (i + 0.5);
+      const col = colorOfSample(r.sample);
+      const lbl = String(r.sample || "").length > 16 ? String(r.sample).slice(0, 14) + "…" : String(r.sample || "");
+
+      svg += `<g class="cooks-col" data-idx="${i}" style="cursor:pointer;">`;
+      // Full-height transparent hit target for effortless hovering
+      svg += `<rect x="${padL + stepX * i}" y="${padT}" width="${stepX}" height="${plotH}" fill="transparent"/>`;
+
+      if (mode === "boxplot") {
+        if (isFiniteNum(r.whisker_low) && r.whisker_low > 0 && isFiniteNum(r.whisker_high) && r.whisker_high > 0) {
+          const yLow = sy(r.whisker_low), yHigh = sy(r.whisker_high);
+          svg += `<line x1="${cx}" y1="${yLow}" x2="${cx}" y2="${yHigh}" stroke="#475569" stroke-width="1.2"/>`;
+          svg += `<line x1="${cx - boxW * 0.3}" y1="${yLow}" x2="${cx + boxW * 0.3}" y2="${yLow}" stroke="#475569" stroke-width="1.2"/>`;
+          svg += `<line x1="${cx - boxW * 0.3}" y1="${yHigh}" x2="${cx + boxW * 0.3}" y2="${yHigh}" stroke="#475569" stroke-width="1.2"/>`;
+        }
+        if (isFiniteNum(r.q25) && r.q25 > 0 && isFiniteNum(r.q75) && r.q75 > 0) {
+          const yTop = sy(r.q75), yBot = sy(r.q25);
+          svg += `<rect x="${cx - boxW / 2}" y="${yTop}" width="${boxW}" height="${Math.max(1.5, yBot - yTop)}" rx="2" fill="${col}" fill-opacity="0.65" stroke="#1e293b" stroke-width="1"/>`;
+        }
+        if (isFiniteNum(r.median) && r.median > 0) {
+          const yMed = sy(r.median);
+          svg += `<line x1="${cx - boxW / 2}" y1="${yMed}" x2="${cx + boxW / 2}" y2="${yMed}" stroke="#0f172a" stroke-width="2.2"/>`;
+        }
+        if (isFiniteNum(r.q99) && r.q99 > 0) {
+          const yQ99 = sy(r.q99);
+          svg += `<polygon points="${cx},${yQ99 - 4.2} ${cx + 4.2},${yQ99} ${cx},${yQ99 + 4.2} ${cx - 4.2},${yQ99}" fill="#d62728" stroke="#ffffff" stroke-width="0.7"/>`;
+        }
+        if (isFiniteNum(r.max) && r.max > 0 && (!isFiniteNum(r.whisker_high) || r.max > r.whisker_high)) {
+          const yMaxPt = sy(r.max);
+          svg += `<circle cx="${cx}" cy="${yMaxPt}" r="3.2" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>`;
+        }
+      } else {
+        // Fallback quantile-marker plot from sample_qc.csv
+        if (isFiniteNum(r.median) && r.median > 0 && isFiniteNum(r.max) && r.max > 0) {
+          svg += `<line x1="${cx}" y1="${sy(r.median)}" x2="${cx}" y2="${sy(r.max)}" stroke="${col}" stroke-width="1.6"/>`;
+        }
+        if (isFiniteNum(r.median) && r.median > 0) {
+          const yM = sy(r.median);
+          svg += `<line x1="${cx - boxW * 0.38}" y1="${yM}" x2="${cx + boxW * 0.38}" y2="${yM}" stroke="#0f172a" stroke-width="2.2"/>`;
+        }
+        if (isFiniteNum(r.q95) && r.q95 > 0) {
+          const y95 = sy(r.q95);
+          svg += `<line x1="${cx - boxW * 0.28}" y1="${y95}" x2="${cx + boxW * 0.28}" y2="${y95}" stroke="${col}" stroke-width="1.8"/>`;
+        }
+        if (isFiniteNum(r.q99) && r.q99 > 0) {
+          const y99 = sy(r.q99);
+          svg += `<polygon points="${cx},${y99 - 4.2} ${cx + 4.2},${y99} ${cx},${y99 + 4.2} ${cx - 4.2},${y99}" fill="#d62728" stroke="#ffffff" stroke-width="0.7"/>`;
+        }
+        if (isFiniteNum(r.max) && r.max > 0) {
+          svg += `<circle cx="${cx}" cy="${sy(r.max)}" r="3.2" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>`;
+        }
+      }
+
+      svg += `<text x="${cx}" y="${padT + plotH + 10}" transform="rotate(-45 ${cx} ${padT + plotH + 10})" text-anchor="end" font-size="10" fill="#14213d">${escHtml(lbl)}</text>`;
+      svg += `</g>`;
+    });
+
+    svg += `</svg>`;
+    el.innerHTML = svg;
+
+    subEl.textContent = mode === "boxplot"
+      ? `${plotRows.length} samples sorted by Q99 (from cooks_by_sample.csv) · hover for quantiles & top genes`
+      : `${plotRows.length} samples sorted by Q99 (quantile summary from sample_qc.csv — re-run DGE_v3.py for full boxplots)`;
+
+    let legHtml = levels.map(lv =>
+      `<span class="legend-item"><span class="legend-swatch square" style="background:${colMap[lv]};"></span>${escHtml(grpCol)}: ${escHtml(lv)}</span>`
+    ).join("");
+    legHtml += `<span class="legend-item"><span style="display:inline-block;width:12px;height:2px;background:#0f172a;vertical-align:middle;"></span>Median</span>`;
+    legHtml += `<span class="legend-item"><span style="display:inline-block;width:8px;height:8px;background:#d62728;transform:rotate(45deg);vertical-align:middle;"></span>Q99</span>`;
+    legHtml += `<span class="legend-item"><span class="legend-swatch" style="background:#ffffff;border:1.5px solid #1e293b;"></span>Max</span>`;
+    legEl.innerHTML = legHtml;
+
+    el.querySelectorAll(".cooks-col").forEach(g => {
+      g.addEventListener("mousemove", evt => {
+        const r = plotRows[Number(g.dataset.idx)];
+        const meta = sqcBySample[String(r.sample)] || {};
+        const pairs = [];
+        if (grpCol && meta[grpCol] !== undefined) pairs.push([grpCol, String(meta[grpCol])]);
+        if (meta.donor !== undefined && meta.donor !== null) pairs.push(["Donor", String(meta.donor)]);
+        if (isFiniteNum(meta.n_cells)) pairs.push(["Cells (n_cells)", fmtInt(meta.n_cells)]);
+        if (isFiniteNum(meta.library_size)) pairs.push(["Library size", fmtInt(meta.library_size)]);
+        if (isFiniteNum(meta.size_factor)) pairs.push(["Size factor", fmtNum(meta.size_factor, 3)]);
+        if (isFiniteNum(r.n_valid)) pairs.push(["Valid genes", fmtInt(r.n_valid)]);
+        pairs.push(["Median (Q50)", fmtSig(r.median, 3)]);
+        if (isFiniteNum(r.q25) && isFiniteNum(r.q75)) pairs.push(["IQR (Q25 – Q75)", `${fmtSig(r.q25, 3)} – ${fmtSig(r.q75, 3)}`]);
+        if (isFiniteNum(r.whisker_low) && isFiniteNum(r.whisker_high)) pairs.push(["Whiskers (1.5×IQR)", `${fmtSig(r.whisker_low, 3)} – ${fmtSig(r.whisker_high, 3)}`]);
+        if (isFiniteNum(r.q95) || isFiniteNum(r.q99)) pairs.push(["Q95 / Q99", `${fmtSig(r.q95, 3)} / ${fmtSig(r.q99, 3)}`]);
+        const maxStr = `${fmtSig(r.max, 3)}${r.max_gene ? ` (${r.max_gene})` : ""}`;
+        pairs.push(["Max Cook's", maxStr]);
+        if (isFiniteNum(r.n_gt_1) || isFiniteNum(r.n_gt_5)) pairs.push(["Genes D > 1 / D > 5", `${fmtInt(r.n_gt_1 || 0)} / ${fmtInt(r.n_gt_5 || 0)}`]);
+        if (isFiniteNum(r.n_fliers)) pairs.push(["High fliers", fmtInt(r.n_fliers)]);
+        if (r.top_genes) pairs.push(["Top influential genes", String(r.top_genes)]);
+        showTooltip(evt, String(r.sample || "Sample"), pairs);
+      });
+      g.addEventListener("mouseleave", hideTooltip);
     });
   }
 
@@ -6857,10 +8467,6 @@ def build_javascript():
       });
     });
 
-    // Lightbox dismiss
-    const lb = document.getElementById("lightbox");
-    lb.addEventListener("click", () => { lb.style.display = "none"; });
-
     // Responsive redraw of active Canvas plots on window resize
     let resizeTimer = null;
     window.addEventListener("resize", () => {
@@ -6869,6 +8475,7 @@ def build_javascript():
         if (STATE.activeTab === "de") renderDeTab();
         else if (STATE.activeTab === "gsea") renderGseaTab();
         else if (STATE.activeTab === "compare") renderCompareTab();
+        else if (STATE.activeTab === "diagnostics") renderDiagnosticsTab();
       }, 150);
     });
 

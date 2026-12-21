@@ -4,18 +4,19 @@ Unit and integration tests for `scripts/DGE_comprehensive.py`.
 
 Verifies:
 1. Single-analysis (`--dge_dir`) end-to-end HTML generation with DE, global
-   BH-FDR, shrunken LFC, GSEA, and full `inspection/` diagnostics + PNGs.
+   BH-FDR, shrunken LFC, GSEA, and full `inspection/` diagnostics + interactive
+   `dispersion.csv` / `cooks_by_sample.csv` tables (both PyDESeq2 and edgeR).
 2. Multi-analysis (`--comparison_dir`) end-to-end HTML generation with
    auto-discovered source `DGE_v3.py` diagnostics, relocated-directory graceful
    degradation, and `--dge_dirs` / `--dge_names` re-attachment.
 3. Safety & edge cases: `</script>` JSON escaping, `NaN`/`Inf` sanitization,
    `--max_genes_per_celltype` / `--max_pathways_per_set` prioritization,
-   `--no-embed_pngs`, and zero external CDN dependencies.
+   deprecated `--no-embed_pngs` compatibility, zero embedded PNGs, and zero
+   external CDN dependencies.
 4. Code hygiene: 100% function docstring coverage and 100% CLI `help=` coverage.
 """
 
 import ast
-import base64
 import json
 from pathlib import Path
 import re
@@ -35,12 +36,6 @@ import DGE_compare as dge_compare  # noqa: E402
 import DGE_comprehensive as dge_comp  # noqa: E402
 
 
-# Minimal valid 1x1 transparent PNG bytes for testing base64 embedding
-TINY_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
-)
-
-
 def extract_embedded_json(html_text):
     """Extract and parse the inline `<script id="dge-data" type="application/json">` payload."""
     m = re.search(
@@ -58,6 +53,7 @@ def make_synthetic_dge_dir(
     annotation="cell_type_coarse",
     shift=0.0,
     include_inspection=True,
+    method="pydeseq2",
 ):
     """Create a realistic synthetic DGE_v3.py output directory for testing."""
     root = Path(base_dir) / analysis_name
@@ -69,7 +65,7 @@ def make_synthetic_dge_dir(
         "analysis_name": analysis_name,
         "input_file": f"/data/projects/study_{analysis_name}.h5ad",
         "annotation": annotation,
-        "method": "pydeseq2",
+        "method": method,
         "formula": "~ donor + treatment",
         "contrast_variable": "treatment",
         "contrast_test": "Drug",
@@ -112,7 +108,7 @@ def make_synthetic_dge_dir(
         summary_rows.append(
             {
                 "analysis_name": analysis_name,
-                "method": "pydeseq2",
+                "method": method,
                 "formula": "~ donor + treatment",
                 "contrast_variable": "treatment",
                 "contrast_test": "Drug",
@@ -266,8 +262,53 @@ def make_synthetic_dge_dir(
                 f"Cell type: {raw_ct}\nSamples: 6\nQC status: OK\n",
                 encoding="utf-8",
             )
-            (idir / "dispersion.png").write_bytes(TINY_PNG)
-            (idir / "cooks_by_sample.png").write_bytes(TINY_PNG)
+            if method == "edger":
+                pd.DataFrame(
+                    {
+                        "gene": ["APOE", "TREM2", "SPP1", "RPL13", "MALAT1"],
+                        "ave_log_cpm": [5.2, 1.1, 4.0, 6.8, 2.5],
+                        "tagwise_dispersion": [0.04, 0.25, 0.06, 2.5e-5, 0.09],
+                        "trended_dispersion": [0.05, 0.20, 0.07, 0.03, 0.11],
+                        "common_dispersion": [0.09] * 5,
+                        "is_outlier": [False, True, False, False, False],
+                        "ql_dispersion": [1.0, 1.8, 0.95, 0.85, 1.1],
+                        "ql_df_prior": [10.0, 3.0, 10.0, 10.0, 10.0],
+                        "ql_outlier": [False, True, False, False, False],
+                    }
+                ).to_csv(idir / "dispersion.csv", index=False)
+            else:
+                pd.DataFrame(
+                    {
+                        "gene": ["APOE", "TREM2", "SPP1", "RPL13", "MALAT1"],
+                        "mean_count": [1250.5, 420.2, 880.0, 5000.0, 3200.0],
+                        "genewise_dispersion": [0.08, 0.22, 0.14, 2.5e-5, 0.09],
+                        "fitted_dispersion": [0.07, 0.18, 0.11, 0.04, 0.06],
+                        "final_dispersion": [0.075, 0.21, 0.12, 2.8e-5, 0.065],
+                        "is_outlier": [False, True, False, False, False],
+                        "map_converged": [True, True, True, True, True],
+                    }
+                ).to_csv(idir / "dispersion.csv", index=False)
+                pd.DataFrame(
+                    {
+                        "sample": samples,
+                        "n_valid": [500] * 6,
+                        "min": [1e-5] * 6,
+                        "whisker_low": [2e-5] * 6,
+                        "q05": [5e-5] * 6,
+                        "q25": [0.01, 0.012, 0.009, 0.011, 0.013, 0.01],
+                        "median": [0.04, 0.05, 0.035, 0.045, 0.048, 0.042],
+                        "q75": [0.12, 0.14, 0.11, 0.13, 0.15, 0.12],
+                        "q95": [0.35, 0.39, 0.31, 0.37, 0.42, 0.34],
+                        "q99": [0.42, 0.38, 0.51, 0.44, 0.39, 0.47],
+                        "whisker_high": [0.28, 0.31, 0.25, 0.29, 0.33, 0.27],
+                        "max": [1.8, 0.9, 6.2, 1.4, 0.8, 1.1],
+                        "max_gene": ["APOE", "TREM2", "SPP1", "APOE", "RPL13", "MALAT1"],
+                        "n_gt_1": [1, 0, 2, 1, 0, 1],
+                        "n_gt_5": [0, 0, 1, 0, 0, 0],
+                        "n_fliers": [4, 2, 6, 3, 1, 2],
+                        "top_genes": ["APOE (1.8), SPP1 (0.9)"] * 6,
+                    }
+                ).to_csv(idir / "cooks_by_sample.csv", index=False)
 
     return root
 
@@ -390,11 +431,35 @@ def test_single_analysis_end_to_end():
         bad_row = [r for r in de_tbl["rows"] if r[gene_idx] == "BAD</script>GENE"][0]
         assert bad_row[lfc_idx] is None
 
-        # Verify base64 PNGs embedded in inspection
+        # Verify zero static PNGs are embedded in the HTML report
+        assert "data:image/png;base64," not in text
+
+        # Verify interactive dispersion & Cook's CSV tables embedded with high precision
         insp = payload["inspection"]["run_primary"]["CD4_T_Memory"]
-        assert insp["images"]["dispersion"].startswith("data:image/png;base64,")
-        assert insp["images"]["cooks"].startswith("data:image/png;base64,")
+        assert "images" not in insp
+        assert insp["dispersion"]["method"] == "pydeseq2"
+        d_cols = insp["dispersion"]["columns"]
+        g_idx = d_cols.index("gene")
+        gw_idx = d_cols.index("genewise_dispersion")
+        rpl_row = [r for r in insp["dispersion"]["rows"] if r[g_idx] == "RPL13"][0]
+        assert rpl_row[gw_idx] == 2.5e-5
+        assert len(insp["cooks"]["rows"]) == 6
+        c_cols = insp["cooks"]["columns"]
+        assert insp["cooks"]["rows"][0][c_cols.index("min")] == 1e-5
         assert insp["pca"]["pc1_var"] == 41.2
+
+        # Also verify edgeR single-analysis interactive BCV data without Cook's or PNGs
+        edger_dir = make_synthetic_dge_dir(tmp, analysis_name="run_edger", method="edger")
+        edger_html = Path(tmp) / "edger_report.html"
+        dge_comp.main(["--dge_dir", str(edger_dir), "--output", str(edger_html)])
+        edger_text = edger_html.read_text(encoding="utf-8")
+        assert "data:image/png;base64," not in edger_text
+        edger_payload = extract_embedded_json(edger_text)
+        edger_insp = edger_payload["inspection"]["run_edger"]["CD4_T_Memory"]
+        assert "images" not in edger_insp
+        assert "cooks" not in edger_insp
+        assert edger_insp["dispersion"]["method"] == "edger"
+        assert edger_insp["dispersion"]["common_bcv"] == 0.3
     print("PASS: test_single_analysis_end_to_end")
 
 
@@ -480,8 +545,13 @@ def test_capping_and_no_embed_pngs():
         gsea_rows = payload["gsea"]["capped_run"]["CD4_T_Memory"]["MSigDB_Hallmark_2020"]["rows"]
         assert len(gsea_rows) == 2
         assert len(payload["meta"]["truncation_notes"]) > 0
-        # No images when --no-embed_pngs is passed
+        # Dispersion rows are also capped (retaining outlier gene) and no static PNG images exist
+        disp_tbl = payload["inspection"]["capped_run"]["CD4_T_Memory"]["dispersion"]
+        assert len(disp_tbl["rows"]) == 3
+        dg_idx = disp_tbl["columns"].index("gene")
+        assert "TREM2" in {r[dg_idx] for r in disp_tbl["rows"]}
         assert "images" not in payload["inspection"]["capped_run"]["CD4_T_Memory"]
+        assert "data:image/png;base64," not in out_html.read_text(encoding="utf-8")
     print("PASS: test_capping_and_no_embed_pngs")
 
 
@@ -561,10 +631,111 @@ def test_docstrings_and_cli_help_coverage():
     print("PASS: test_docstrings_and_cli_help_coverage")
 
 
+def test_donor_replicate_collapse_summary():
+    """Verify per-stratum before/after counts and commentary for --collapse_donor_replicates."""
+    design_rep = pd.DataFrame(
+        [
+            {"sample": "S1_ctrl_a", "donor": "D1", "treatment": "Control"},
+            {"sample": "S1_ctrl_b", "donor": "D1", "treatment": "Control"},
+            {"sample": "S1_trt_a", "donor": "D1", "treatment": "Drug"},
+            {"sample": "S2_ctrl", "donor": "D2", "treatment": "Control"},
+            {"sample": "S2_trt", "donor": "D2", "treatment": "Drug"},
+            {"sample": "S3_ctrl", "donor": "D3", "treatment": "Control"},
+            {"sample": "S3_trt_a", "donor": "D3", "treatment": "Drug"},
+            {"sample": "S3_trt_b", "donor": "D3", "treatment": "Drug"},
+            {"sample": "S3_trt_c", "donor": "D3", "treatment": "Drug"},
+        ]
+    )
+    base_manifest = {
+        "formula": "~ donor + treatment",
+        "contrast_variable": "treatment",
+        "contrast_test": "Drug",
+        "contrast_reference": "Control",
+        "min_samples_per_group": 2,
+        "min_informative_donors": 3,
+        "drop_singleton_unpaired_donors": True,
+    }
+
+    # Case 1: Replicates present, option NOT applied -> likely problematic (REVIEW)
+    s_uncollapsed = dge_comp.summarize_donor_replicate_collapse(
+        design_rep,
+        manifest={**base_manifest, "collapse_donor_replicates": False},
+    )
+    assert s_uncollapsed["collapse_applied"] is False
+    assert s_uncollapsed["n_strata"] == 6
+    assert s_uncollapsed["n_replicated_strata"] == 2
+    assert s_uncollapsed["n_samples_before"] == 9
+    assert s_uncollapsed["n_samples_after"] == 6
+    assert s_uncollapsed["n_samples_effective"] == 9
+    assert s_uncollapsed["max_replicates_per_stratum"] == 3
+    assert s_uncollapsed["assessment"]["status"] == "REVIEW"
+    assert "NOT applied" in s_uncollapsed["assessment"]["headline"]
+    assert any("pseudoreplication" in c.lower() for c in s_uncollapsed["assessment"]["comments"])
+
+    # Case 2: Replicates present, option APPLIED -> pseudoreplication eliminated (CHECK due to uneven/small strata)
+    s_collapsed = dge_comp.summarize_donor_replicate_collapse(
+        design_rep,
+        manifest={**base_manifest, "collapse_donor_replicates": True},
+    )
+    assert s_collapsed["collapse_applied"] is True
+    assert s_collapsed["n_samples_before"] == 9
+    assert s_collapsed["n_samples_after"] == 6
+    assert s_collapsed["n_samples_effective"] == 6
+    assert s_collapsed["assessment"]["status"] == "CHECK"
+    assert "eliminated" in s_collapsed["assessment"]["headline"].lower()
+    assert all(r["n_effective"] == 1 for r in s_collapsed["strata"])
+
+    # Case 3: No replicated strata -> no-op (OK)
+    design_norep = pd.DataFrame(
+        [
+            {"sample": "S1_ctrl", "donor": "D1", "treatment": "Control"},
+            {"sample": "S1_trt", "donor": "D1", "treatment": "Drug"},
+            {"sample": "S2_ctrl", "donor": "D2", "treatment": "Control"},
+            {"sample": "S2_trt", "donor": "D2", "treatment": "Drug"},
+            {"sample": "S3_ctrl", "donor": "D3", "treatment": "Control"},
+            {"sample": "S3_trt", "donor": "D3", "treatment": "Drug"},
+        ]
+    )
+    s_norep = dge_comp.summarize_donor_replicate_collapse(
+        design_norep,
+        manifest={**base_manifest, "collapse_donor_replicates": False},
+    )
+    assert s_norep["n_replicated_strata"] == 0
+    assert s_norep["n_samples_before"] == 6
+    assert s_norep["n_samples_after"] == 6
+    assert s_norep["assessment"]["status"] == "OK"
+
+    # Case 4: Missing donor column -> graceful fallback
+    s_nodonor = dge_comp.summarize_donor_replicate_collapse(
+        design_norep.drop(columns=["donor"]),
+        manifest={
+            **base_manifest,
+            "formula": "~ treatment",
+            "collapse_donor_replicates": False,
+        },
+    )
+    assert s_nodonor["has_donor_column"] is False
+    assert s_nodonor["assessment"]["status"] == "OK"
+
+    # Case 5: End-to-end HTML embeds donor_collapse and renders section
+    with tempfile.TemporaryDirectory() as tmp:
+        dge_dir = make_synthetic_dge_dir(tmp, analysis_name="dc_test")
+        out_html = Path(tmp) / "dc_report.html"
+        dge_comp.main(["--dge_dir", str(dge_dir), "--output", str(out_html)])
+        html_text = out_html.read_text(encoding="utf-8")
+        assert 'id="ov-donor-collapse-card"' in html_text
+        assert "renderDonorCollapseSummary" in html_text
+        payload = extract_embedded_json(html_text)
+        assert "dc_test" in payload["donor_collapse"]
+        assert "strata" in payload["donor_collapse"]["dc_test"]
+    print("PASS: test_donor_replicate_collapse_summary")
+
+
 if __name__ == "__main__":
     test_single_analysis_end_to_end()
     test_comparison_mode_and_source_enrichment()
     test_dge_compare_copies_cell_counts_and_renders_offline()
     test_capping_and_no_embed_pngs()
+    test_donor_replicate_collapse_summary()
     test_docstrings_and_cli_help_coverage()
     print("\nAll DGE_comprehensive tests passed.")

@@ -105,8 +105,10 @@ Outputs (written under `<project_dir>/scribble/DGE/<analysis_name_safe>/`)
               (plus GSEApy-generated gene_sets.gmt, report CSV, and enrichment PDFs)
   inspection/<annotation>/
       <celltype_safe>/
+          cooks_by_sample.csv                         Sample-level Cook's distance boxplot summary, quantiles, and top genes (PyDESeq2 only)
           cooks_by_sample.png                         Sample-level Cook's distance boxplots (PyDESeq2 only)
           diagnostics.txt                             Human-readable QC summary, depth balance, and multiplicity caveats
+          dispersion.csv                              Per-gene PyDESeq2 dispersion or edgeR BCV/QL diagnostic table
           dispersion.png                              PyDESeq2 dispersion or edgeR BCV diagnostic scatter plot
           pca_donor.png                               Pseudobulk PCA coloured by donor (when donor column is present)
           pca_<contrast_variable_safe>.png            Pseudobulk PCA coloured by contrast variable
@@ -2327,6 +2329,12 @@ def generate_edger_inspection(
         cell_type,
         cell_dir,
     )
+    save_edger_dispersion_data(
+        dge,
+        counts.columns.astype(str).tolist(),
+        cell_dir,
+        fit=fit,
+    )
     return generate_inspection(
         sample_names=sample_names,
         normed=normed,
@@ -2459,6 +2467,11 @@ def generate_inspection(
             cooks,
             sample_names,
             cell_type,
+            cell_dir,
+        )
+        save_cooks_summary(
+            cooks,
+            sample_names,
             cell_dir,
         )
         cooks_metrics = (
@@ -3215,7 +3228,7 @@ def plot_dispersion(
     cell_type,
     cell_dir,
 ):
-    """Plot gene-wise and final dispersion estimates (guarded for private fields)."""
+    """Plot gene-wise, fitted trend, and final dispersion estimates (guarded for private fields)."""
     var = dds.var
     if "_normed_means" in var.columns:
         x = np.asarray(var["_normed_means"], dtype=float)
@@ -3229,6 +3242,11 @@ def plot_dispersion(
         if "genewise_dispersions" in var.columns
         else np.full(dds.n_vars, np.nan, dtype=float)
     )
+    y_fitted = (
+        np.asarray(var["fitted_dispersions"], dtype=float)
+        if "fitted_dispersions" in var.columns
+        else np.full(dds.n_vars, np.nan, dtype=float)
+    )
     y_final = (
         np.asarray(var["dispersions"], dtype=float)
         if "dispersions" in var.columns
@@ -3240,6 +3258,12 @@ def plot_dispersion(
         & np.isfinite(y_genewise)
         & (y_genewise > 0)
     )
+    valid_fitted = (
+        (x > 0)
+        & np.isfinite(x)
+        & np.isfinite(y_fitted)
+        & (y_fitted > 0)
+    )
     valid_final = (
         (x > 0)
         & np.isfinite(x)
@@ -3247,7 +3271,7 @@ def plot_dispersion(
         & (y_final > 0)
     )
     fig, ax = plt.subplots(figsize=(7, 6))
-    if not (valid_gene.any() or valid_final.any()):
+    if not (valid_gene.any() or valid_final.any() or valid_fitted.any()):
         ax.text(
             0.5,
             0.5,
@@ -3262,20 +3286,38 @@ def plot_dispersion(
         fig.savefig(cell_dir / "dispersion.png", dpi=200, bbox_inches="tight")
         plt.close(fig)
         return
-    ax.scatter(
-        x[valid_gene],
-        y_genewise[valid_gene],
-        s=5,
-        alpha=0.2,
-        label="Gene-wise",
-    )
-    ax.scatter(
-        x[valid_final],
-        y_final[valid_final],
-        s=5,
-        alpha=0.3,
-        label="Final",
-    )
+    if valid_gene.any():
+        ax.scatter(
+            x[valid_gene],
+            y_genewise[valid_gene],
+            s=5,
+            alpha=0.25,
+            color="#4d4d4d",
+            label="Gene-wise",
+            zorder=1,
+        )
+    if valid_final.any():
+        ax.scatter(
+            x[valid_final],
+            y_final[valid_final],
+            s=5,
+            alpha=0.35,
+            color="#1f77b4",
+            label="Final",
+            zorder=2,
+        )
+    if valid_fitted.any():
+        x_fit = x[valid_fitted]
+        y_fit = y_fitted[valid_fitted]
+        order = np.argsort(x_fit)
+        ax.plot(
+            x_fit[order],
+            y_fit[order],
+            color="#d62728",
+            linewidth=2.0,
+            label="Fitted trend",
+            zorder=3,
+        )
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlabel("Mean normalized count")
@@ -3284,7 +3326,7 @@ def plot_dispersion(
         f"{cell_type}\n"
         "Dispersion estimates"
     )
-    ax.legend()
+    ax.legend(markerscale=2, frameon=True)
     fig.tight_layout()
     fig.savefig(
         cell_dir / "dispersion.png",
@@ -3294,79 +3336,273 @@ def plot_dispersion(
     plt.close(fig)
 
 
+def save_deseq2_dispersion_data(dds, cell_dir):
+    """
+    Export per-gene PyDESeq2 dispersion estimates to `dispersion.csv` so
+    `DGE_comprehensive.py` can render interactive dispersion plots without
+    embedding static PNGs.
+    """
+    var = dds.var
+    genes = (
+        [str(g) for g in dds.var_names]
+        if hasattr(dds, "var_names")
+        else [str(g) for g in var.index]
+    )
+    n_genes = len(genes)
+
+    if "_normed_means" in var.columns:
+        mean_count = np.asarray(var["_normed_means"], dtype=float)
+    elif "normed_counts" in dds.layers:
+        mean_count = np.asarray(dds.layers["normed_counts"], dtype=float).mean(axis=0)
+    else:
+        mean_count = np.full(n_genes, np.nan, dtype=float)
+
+    genewise = (
+        np.asarray(var["genewise_dispersions"], dtype=float)
+        if "genewise_dispersions" in var.columns
+        else np.full(n_genes, np.nan, dtype=float)
+    )
+    fitted = (
+        np.asarray(var["fitted_dispersions"], dtype=float)
+        if "fitted_dispersions" in var.columns
+        else np.full(n_genes, np.nan, dtype=float)
+    )
+    final = (
+        np.asarray(var["dispersions"], dtype=float)
+        if "dispersions" in var.columns
+        else np.full(n_genes, np.nan, dtype=float)
+    )
+    if "_outlier_genes" in var.columns:
+        raw_out = pd.Series(np.asarray(var["_outlier_genes"]), dtype=object)
+        is_outlier = raw_out.where(raw_out.notna(), False).astype(bool).to_numpy()
+    else:
+        is_outlier = np.zeros(n_genes, dtype=bool)
+
+    data = {
+        "gene": genes,
+        "mean_count": mean_count,
+        "genewise_dispersion": genewise,
+        "fitted_dispersion": fitted,
+        "final_dispersion": final,
+        "is_outlier": is_outlier,
+    }
+    if "_MAP_converged" in var.columns:
+        raw_conv = pd.Series(np.asarray(var["_MAP_converged"]), dtype=object)
+        data["map_converged"] = [
+            bool(v) if pd.notna(v) else np.nan for v in raw_conv
+        ]
+
+    pd.DataFrame(data).to_csv(cell_dir / "dispersion.csv", index=False)
+
+
 def plot_edger_dispersion(
     dge,
     cell_type,
     cell_dir,
 ):
     """
-    Plot edgeR tagwise dispersions
-    against average logCPM.
+    Plot edgeR tagwise BCV points, trended BCV curve, and common BCV
+    reference line against average logCPM.
     """
-    ave_log_cpm = np.asarray(
-        dge.rx2(
-            "AveLogCPM"
+    ave_log_cpm = _safe_r_extract(dge, "AveLogCPM")
+    tagwise_dispersion = _safe_r_extract(dge, "tagwise.dispersion")
+    trended_dispersion = _safe_r_extract(dge, "trended.dispersion")
+    common_dispersion = _safe_r_extract(dge, "common.dispersion")
+
+    if (
+        ave_log_cpm is not None
+        and tagwise_dispersion is not None
+        and ave_log_cpm.size == tagwise_dispersion.size
+    ):
+        valid_tagwise = (
+            np.isfinite(ave_log_cpm)
+            & np.isfinite(tagwise_dispersion)
+            & (tagwise_dispersion > 0)
         )
-    )
-    tagwise_dispersion = np.asarray(
-        dge.rx2(
-            "tagwise.dispersion"
+    else:
+        valid_tagwise = np.array([], dtype=bool)
+
+    if (
+        ave_log_cpm is not None
+        and trended_dispersion is not None
+        and ave_log_cpm.size == trended_dispersion.size
+    ):
+        valid_trend = (
+            np.isfinite(ave_log_cpm)
+            & np.isfinite(trended_dispersion)
+            & (trended_dispersion > 0)
         )
-    )
-    valid = (
-        np.isfinite(
-            ave_log_cpm
+    else:
+        valid_trend = np.array([], dtype=bool)
+
+    common_bcv = None
+    if common_dispersion is not None:
+        valid_common = common_dispersion[
+            np.isfinite(common_dispersion) & (common_dispersion > 0)
+        ]
+        if valid_common.size > 0:
+            common_bcv = float(np.sqrt(valid_common[0]))
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+    if not (valid_tagwise.any() or valid_trend.any() or common_bcv is not None):
+        ax.text(
+            0.5,
+            0.5,
+            "No valid edgeR BCV estimates available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
         )
-        &
-        np.isfinite(
-            tagwise_dispersion
+        ax.set_axis_off()
+        ax.set_title(f"{cell_type}\nedgeR BCV estimates")
+        fig.tight_layout()
+        fig.savefig(cell_dir / "dispersion.png", dpi=200, bbox_inches="tight")
+        plt.close(fig)
+        return
+
+    if valid_tagwise.any():
+        ax.scatter(
+            ave_log_cpm[valid_tagwise],
+            np.sqrt(tagwise_dispersion[valid_tagwise]),
+            s=5,
+            alpha=0.3,
+            color="#1f77b4",
+            label="Tagwise BCV",
+            zorder=2,
         )
-        &
-        (
-            tagwise_dispersion > 0
+
+    if valid_trend.any():
+        x_trend = ave_log_cpm[valid_trend]
+        y_trend = np.sqrt(trended_dispersion[valid_trend])
+        order = np.argsort(x_trend)
+        ax.plot(
+            x_trend[order],
+            y_trend[order],
+            color="#d62728",
+            linewidth=2.0,
+            label="Trended BCV",
+            zorder=4,
         )
-    )
-    bcv = np.sqrt(
-        np.clip(
-            tagwise_dispersion[
-                valid
-            ],
-            a_min=0,
-            a_max=None,
+
+    if common_bcv is not None:
+        ax.axhline(
+            common_bcv,
+            color="#333333",
+            linestyle="--",
+            linewidth=1.5,
+            label=f"Common BCV ({common_bcv:.3f})",
+            zorder=3,
         )
-    )
-    fig, ax = plt.subplots(
-        figsize=(7, 6)
-    )
-    ax.scatter(
-        ave_log_cpm[
-            valid
-        ],
-        bcv,
-        s=5,
-        alpha=0.3,
-    )
-    ax.set_yscale(
-        "log"
-    )
-    ax.set_xlabel(
-        "Average logCPM"
-    )
-    ax.set_ylabel(
-        "Biological coefficient of variation"
-    )
+
+    ax.set_yscale("log")
+    ax.set_xlabel("Average logCPM")
+    ax.set_ylabel("Biological coefficient of variation")
     ax.set_title(
         f"{cell_type}\n"
         "edgeR BCV estimates"
     )
+    ax.legend(markerscale=2, frameon=True)
     fig.tight_layout()
     fig.savefig(
-        cell_dir /
-        "dispersion.png",
+        cell_dir / "dispersion.png",
         dpi=200,
         bbox_inches="tight",
     )
     plt.close(fig)
+
+
+def save_edger_dispersion_data(dge, gene_names, cell_dir, fit=None):
+    """
+    Export per-gene edgeR dispersion and optional quasi-likelihood diagnostics
+    to `dispersion.csv` so `DGE_comprehensive.py` can render interactive BCV
+    plots without embedding static PNGs.
+    """
+    ave_log_cpm = _safe_r_extract(dge, "AveLogCPM")
+    tagwise_dispersion = _safe_r_extract(dge, "tagwise.dispersion")
+    trended_dispersion = _safe_r_extract(dge, "trended.dispersion")
+    common_dispersion = _safe_r_extract(dge, "common.dispersion")
+
+    if tagwise_dispersion is not None and tagwise_dispersion.size > 0:
+        n_genes = int(tagwise_dispersion.size)
+    elif ave_log_cpm is not None and ave_log_cpm.size > 0:
+        n_genes = int(ave_log_cpm.size)
+    elif gene_names is not None and len(gene_names) > 0:
+        n_genes = len(gene_names)
+    else:
+        return
+
+    if gene_names is not None and len(gene_names) == n_genes:
+        genes = [str(g) for g in gene_names]
+    else:
+        genes = [f"gene_{i}" for i in range(n_genes)]
+
+    def _align(arr, allow_broadcast=False):
+        if arr is None:
+            return np.full(n_genes, np.nan, dtype=float)
+        if arr.size == n_genes:
+            return arr
+        if allow_broadcast and arr.size == 1:
+            return np.full(n_genes, float(arr[0]), dtype=float)
+        return np.full(n_genes, np.nan, dtype=float)
+
+    ave_arr = _align(ave_log_cpm)
+    tag_arr = _align(tagwise_dispersion)
+    trend_arr = _align(trended_dispersion)
+
+    common_disp_val = np.nan
+    if common_dispersion is not None:
+        valid_common = common_dispersion[
+            np.isfinite(common_dispersion) & (common_dispersion > 0)
+        ]
+        if valid_common.size > 0:
+            common_disp_val = float(valid_common[0])
+
+    # Match the MAD / IQR outlier rule used in calculate_edger_model_diagnostics()
+    is_outlier = np.zeros(n_genes, dtype=bool)
+    valid_tag_mask = np.isfinite(tag_arr) & (tag_arr > 0)
+    if valid_tag_mask.any():
+        valid_tag = tag_arr[valid_tag_mask]
+        med_disp = float(np.median(valid_tag))
+        mad_disp = float(np.median(np.abs(valid_tag - med_disp)))
+        if mad_disp > 0.0:
+            is_outlier = valid_tag_mask & (tag_arr > (med_disp + 5.0 * mad_disp))
+        else:
+            q75, q25 = np.percentile(valid_tag, [75, 25])
+            iqr = float(q75 - q25)
+            if iqr > 0.0:
+                is_outlier = valid_tag_mask & (tag_arr > (q75 + 3.0 * iqr))
+
+    data = {
+        "gene": genes,
+        "ave_log_cpm": ave_arr,
+        "tagwise_dispersion": tag_arr,
+        "trended_dispersion": trend_arr,
+        "common_dispersion": np.full(n_genes, common_disp_val, dtype=float),
+        "is_outlier": is_outlier,
+    }
+
+    ql_disp = _safe_r_extract(fit, "s2.post")
+    if ql_disp is None:
+        ql_disp = _safe_r_extract(fit, "var.post")
+    if ql_disp is not None:
+        data["ql_dispersion"] = _align(ql_disp)
+
+    ql_df_prior = _safe_r_extract(fit, "df.prior")
+    if ql_df_prior is not None:
+        aligned_df = _align(ql_df_prior, allow_broadcast=True)
+        data["ql_df_prior"] = aligned_df
+        valid_df = aligned_df[np.isfinite(aligned_df) & (aligned_df > 0)]
+        if valid_df.size > 0:
+            med_df = float(np.median(valid_df))
+            data["ql_outlier"] = (
+                np.isfinite(aligned_df)
+                & (aligned_df > 0)
+                & (aligned_df < 0.5 * med_df)
+            )
+        else:
+            data["ql_outlier"] = np.zeros(n_genes, dtype=bool)
+
+    pd.DataFrame(data).to_csv(cell_dir / "dispersion.csv", index=False)
 
 
 # ------------------------------------------------------------------
@@ -3463,6 +3699,88 @@ def plot_cooks(
         bbox_inches="tight",
     )
     plt.close(fig)
+
+
+def save_cooks_summary(cooks, sample_names, cell_dir):
+    """
+    Export per-sample Cook's distance boxplot statistics (quantiles, Tukey
+    1.5xIQR whiskers, counts > 1 / > 5, and top influential genes) to
+    `cooks_by_sample.csv` for interactive plotting in `DGE_comprehensive.py`.
+    """
+    rows = []
+    for sample in sample_names:
+        series = (
+            pd.to_numeric(cooks.loc[sample], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+        )
+        pos = series[series > 0]
+        if pos.empty:
+            rows.append(
+                {
+                    "sample": str(sample),
+                    "n_valid": 0,
+                    "min": np.nan,
+                    "whisker_low": np.nan,
+                    "q05": np.nan,
+                    "q25": np.nan,
+                    "median": np.nan,
+                    "q75": np.nan,
+                    "q95": np.nan,
+                    "q99": np.nan,
+                    "whisker_high": np.nan,
+                    "max": np.nan,
+                    "max_gene": "",
+                    "n_gt_1": 0,
+                    "n_gt_5": 0,
+                    "n_fliers": 0,
+                    "top_genes": "",
+                }
+            )
+            continue
+
+        vals = pos.to_numpy(dtype=float)
+        q05, q25, median, q75, q95, q99 = np.percentile(
+            vals, [5, 25, 50, 75, 95, 99]
+        )
+        iqr = float(q75 - q25)
+        low_candidates = vals[vals >= (q25 - 1.5 * iqr)]
+        high_candidates = vals[vals <= (q75 + 1.5 * iqr)]
+        whisker_low = float(low_candidates.min()) if low_candidates.size > 0 else float(q25)
+        whisker_high = float(high_candidates.max()) if high_candidates.size > 0 else float(q75)
+        n_gt_1 = int(np.sum(vals > 1.0))
+        n_gt_5 = int(np.sum(vals > 5.0))
+        n_fliers = int(np.sum(vals > whisker_high))
+        top3 = pos.nlargest(3)
+        max_gene = str(top3.index[0])
+        top_genes = ", ".join(f"{g} ({float(v):.3g})" for g, v in top3.items())
+
+        rows.append(
+            {
+                "sample": str(sample),
+                "n_valid": int(vals.size),
+                "min": float(vals.min()),
+                "whisker_low": whisker_low,
+                "q05": float(q05),
+                "q25": float(q25),
+                "median": float(median),
+                "q75": float(q75),
+                "q95": float(q95),
+                "q99": float(q99),
+                "whisker_high": whisker_high,
+                "max": float(vals.max()),
+                "max_gene": max_gene,
+                "n_gt_1": n_gt_1,
+                "n_gt_5": n_gt_5,
+                "n_fliers": n_fliers,
+                "top_genes": top_genes,
+            }
+        )
+
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        out_df = out_df.sort_values("q99", ascending=False, na_position="last")
+    out_df.to_csv(cell_dir / "cooks_by_sample.csv", index=False)
 
 
 def calculate_cooks_metrics(sample_info):
@@ -3975,6 +4293,10 @@ def generate_deseq2_inspection(
     plot_dispersion(
         dds,
         cell_type,
+        cell_dir,
+    )
+    save_deseq2_dispersion_data(
+        dds,
         cell_dir,
     )
     return generate_inspection(

@@ -346,6 +346,207 @@ def test_edger_ql_diagnostics_mad0_and_deseq_guards():
     assert not future_warns, f"Unexpected FutureWarnings: {future_warns}"
 
 
+def test_dispersion_trend_plots():
+    dge = load_module("DGE_v3_disp_plots", DGE_V3_PATH)
+
+    # Helper to capture matplotlib Axes created inside plotting functions
+    real_subplots = dge.plt.subplots
+
+    def _capture_call(fn, *args, **kwargs):
+        captured = {}
+
+        def _spy_subplots(*sp_args, **sp_kwargs):
+            fig, ax = real_subplots(*sp_args, **sp_kwargs)
+            captured["fig"] = fig
+            captured["ax"] = ax
+            return fig, ax
+
+        with mock.patch.object(dge.plt, "subplots", side_effect=_spy_subplots):
+            fn(*args, **kwargs)
+        return captured["ax"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+
+        # 1. edgeR plot with unsorted AveLogCPM, tagwise, trended, and common dispersions
+        fake_edger = _FakeRList(
+            {
+                "AveLogCPM": np.array([5.0, 1.0, 4.0, 2.0, 3.0]),
+                "tagwise.dispersion": np.array([0.04, 0.25, 0.06, 0.16, 0.09]),
+                "trended.dispersion": np.array([0.05, 0.20, 0.07, 0.14, 0.10]),
+                "common.dispersion": np.array([0.09]),
+            }
+        )
+        ax_edger = _capture_call(dge.plot_edger_dispersion, fake_edger, "Neuron", tmp_path)
+        assert (tmp_path / "dispersion.png").is_file()
+        legend_labels = [t.get_text() for t in ax_edger.get_legend().get_texts()]
+        assert "Tagwise BCV" in legend_labels
+        assert "Trended BCV" in legend_labels
+        assert any(lbl.startswith("Common BCV (") for lbl in legend_labels)
+        trend_lines = [ln for ln in ax_edger.get_lines() if ln.get_label() == "Trended BCV"]
+        assert len(trend_lines) == 1
+        assert trend_lines[0].get_color() == "#d62728"
+        x_trend = np.asarray(trend_lines[0].get_xdata(), dtype=float)
+        assert np.all(np.diff(x_trend) >= 0)
+        common_lines = [ln for ln in ax_edger.get_lines() if ln.get_label().startswith("Common BCV (")]
+        assert len(common_lines) == 1
+        assert common_lines[0].get_linestyle() == "--"
+
+        # 2. edgeR fallback when trended.dispersion and common.dispersion are absent
+        fake_edger_minimal = _FakeRList(
+            {
+                "AveLogCPM": np.array([1.0, 2.0, 3.0]),
+                "tagwise.dispersion": np.array([0.04, 0.09, 0.16]),
+            }
+        )
+        ax_min = _capture_call(dge.plot_edger_dispersion, fake_edger_minimal, "Astro", tmp_path)
+        assert (tmp_path / "dispersion.png").is_file()
+        min_labels = [t.get_text() for t in ax_min.get_legend().get_texts()]
+        assert min_labels == ["Tagwise BCV"]
+
+        # 3. edgeR fallback when all dispersions are invalid/NaN
+        fake_edger_empty = _FakeRList(
+            {
+                "AveLogCPM": np.array([1.0, 2.0]),
+                "tagwise.dispersion": np.array([np.nan, 0.0]),
+                "trended.dispersion": np.array([np.nan, -1.0]),
+                "common.dispersion": np.array([np.nan]),
+            }
+        )
+        ax_empty = _capture_call(dge.plot_edger_dispersion, fake_edger_empty, "EmptyCT", tmp_path)
+        assert (tmp_path / "dispersion.png").is_file()
+        texts = [t.get_text() for t in ax_empty.texts]
+        assert "No valid edgeR BCV estimates available" in texts
+
+        # 4. PyDESeq2 plot_dispersion with unsorted _normed_means and fitted_dispersions
+        fake_dds = SimpleNamespace(
+            n_vars=4,
+            var=pd.DataFrame(
+                {
+                    "_normed_means": [100.0, 10.0, 50.0, 25.0],
+                    "genewise_dispersions": [0.08, 0.40, 0.15, 0.25],
+                    "fitted_dispersions": [0.09, 0.30, 0.14, 0.20],
+                    "dispersions": [0.09, 0.32, 0.15, 0.22],
+                },
+                index=["G1", "G2", "G3", "G4"],
+            ),
+            layers={},
+        )
+        ax_deseq = _capture_call(dge.plot_dispersion, fake_dds, "Neuron", tmp_path)
+        assert (tmp_path / "dispersion.png").is_file()
+        deseq_labels = [t.get_text() for t in ax_deseq.get_legend().get_texts()]
+        assert deseq_labels == ["Gene-wise", "Final", "Fitted trend"]
+        fit_lines = [ln for ln in ax_deseq.get_lines() if ln.get_label() == "Fitted trend"]
+        assert len(fit_lines) == 1
+        assert fit_lines[0].get_color() == "#d62728"
+        x_fit = np.asarray(fit_lines[0].get_xdata(), dtype=float)
+        assert np.all(np.diff(x_fit) >= 0)
+
+
+def test_inspection_csv_exports():
+    dge = load_module("DGE_v3_insp_csv", DGE_V3_PATH)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+
+        # 1. PyDESeq2 dispersion.csv export
+        deseq_dir = tmp_path / "deseq"
+        deseq_dir.mkdir()
+        fake_dds = SimpleNamespace(
+            n_vars=4,
+            var_names=["G1", "G2", "G3", "G4"],
+            var=pd.DataFrame(
+                {
+                    "_normed_means": [100.0, 10.0, 50.0, 25.0],
+                    "genewise_dispersions": [0.08, 0.40, 0.15, 0.25],
+                    "fitted_dispersions": [0.09, 0.30, 0.14, 0.20],
+                    "dispersions": [0.09, 0.32, 0.15, 0.22],
+                    "_outlier_genes": [False, True, False, None],
+                    "_MAP_converged": [True, True, False, True],
+                },
+                index=["G1", "G2", "G3", "G4"],
+            ),
+            layers={},
+        )
+        dge.save_deseq2_dispersion_data(fake_dds, deseq_dir)
+        dds_csv = pd.read_csv(deseq_dir / "dispersion.csv")
+        assert list(dds_csv.columns) == [
+            "gene",
+            "mean_count",
+            "genewise_dispersion",
+            "fitted_dispersion",
+            "final_dispersion",
+            "is_outlier",
+            "map_converged",
+        ]
+        assert len(dds_csv) == 4
+        assert dds_csv["is_outlier"].tolist() == [False, True, False, False]
+
+        # 2. edgeR dispersion.csv export (with QL diagnostics)
+        edger_dir = tmp_path / "edger"
+        edger_dir.mkdir()
+        fake_edger = _FakeRList(
+            {
+                "AveLogCPM": np.array([5.0, 1.0, 4.0, 2.0, 3.0]),
+                "tagwise.dispersion": np.array([0.04, 0.25, 0.06, 0.16, 0.80]),
+                "trended.dispersion": np.array([0.05, 0.20, 0.07, 0.14, 0.10]),
+                "common.dispersion": np.array([0.09]),
+            }
+        )
+        fake_fit = _FakeRList(
+            {
+                "s2.post": np.array([1.0, 1.2, 0.9, 1.1, 3.8]),
+                "df.prior": np.array([10.0, 10.0, 10.0, 10.0, 2.0]),
+            }
+        )
+        dge.save_edger_dispersion_data(
+            fake_edger,
+            ["G1", "G2", "G3", "G4", "G5"],
+            edger_dir,
+            fit=fake_fit,
+        )
+        edger_csv = pd.read_csv(edger_dir / "dispersion.csv")
+        for col in (
+            "gene",
+            "ave_log_cpm",
+            "tagwise_dispersion",
+            "trended_dispersion",
+            "common_dispersion",
+            "is_outlier",
+            "ql_dispersion",
+            "ql_df_prior",
+            "ql_outlier",
+        ):
+            assert col in edger_csv.columns
+        assert len(edger_csv) == 5
+        assert bool(edger_csv.loc[edger_csv["gene"] == "G5", "ql_outlier"].iloc[0]) is True
+
+        # 3. Cook's distance boxplot summary CSV (including an all-NaN sample)
+        cooks_df = pd.DataFrame(
+            {
+                "G1": [0.1, 0.2, np.nan],
+                "G2": [0.2, 0.4, np.nan],
+                "G3": [0.3, 1.5, np.nan],
+                "G4": [0.4, 6.2, np.nan],
+                "G5": [0.5, 0.8, np.nan],
+            },
+            index=["S_low", "S_high", "S_empty"],
+        )
+        dge.save_cooks_summary(cooks_df, ["S_low", "S_high", "S_empty"], deseq_dir)
+        cooks_csv = pd.read_csv(deseq_dir / "cooks_by_sample.csv")
+        assert list(cooks_csv["sample"]) == ["S_high", "S_low", "S_empty"]
+        high = cooks_csv.iloc[0]
+        assert int(high["n_valid"]) == 5
+        assert int(high["n_gt_1"]) == 2
+        assert int(high["n_gt_5"]) == 1
+        assert high["max_gene"] == "G4"
+        assert "G4" in str(high["top_genes"])
+        assert high["whisker_low"] <= high["q25"] <= high["median"] <= high["q75"] <= high["whisker_high"]
+        empty = cooks_csv.iloc[2]
+        assert int(empty["n_valid"]) == 0
+        assert np.isnan(empty["q99"])
+
+
 # ---------------------------------------------------------------------------
 # Medium 6: DGE_compare zero-sign fix, pyproject extras, legacy deprecation
 # ---------------------------------------------------------------------------
@@ -391,6 +592,8 @@ if __name__ == "__main__":
         test_duplicate_gene_rejection_and_tested_gene_counts,
         test_library_metrics_depth_confounding_and_no_warnings,
         test_edger_ql_diagnostics_mad0_and_deseq_guards,
+        test_dispersion_trend_plots,
+        test_inspection_csv_exports,
         test_dge_compare_zero_sign_and_packaging,
     ]
     for fn in tests:

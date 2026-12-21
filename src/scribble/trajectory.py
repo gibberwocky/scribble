@@ -1681,7 +1681,7 @@ def add_trajectory_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         help="Number of principal components to compute (default: 50)",
     )
     parser.add_argument(
-        "--neighbors",
+        "--neighbours",
         type=int,
         default=20,
         help="Number of nearest neighbors for graph/UMAP construction (default: 20)",
