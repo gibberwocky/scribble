@@ -2163,10 +2163,16 @@ def build_report_payload(args):
         )
         mode = "comparison" if len(analyses) >= 2 else "single"
 
-        # Load collated summary table
+        # Load collated summary table and normalize analysis key for legacy DGE_compare.py outputs
         summary_df = read_csv_safe(comp_dir / "analysis_summary_long.csv")
-        if not summary_df.empty and "cell_type" in summary_df.columns and "cell_type_safe" not in summary_df.columns:
-            summary_df["cell_type_safe"] = summary_df["cell_type"].map(safe_filename)
+        if not summary_df.empty:
+            if "analysis" not in summary_df.columns:
+                if "analysis_dir" in summary_df.columns and summary_df["analysis_dir"].notna().any():
+                    summary_df.insert(0, "analysis", summary_df["analysis_dir"].astype(str))
+                elif "analysis_name" in summary_df.columns and summary_df["analysis_name"].notna().any():
+                    summary_df.insert(0, "analysis", summary_df["analysis_name"].astype(str))
+            if "cell_type" in summary_df.columns and "cell_type_safe" not in summary_df.columns:
+                summary_df["cell_type_safe"] = summary_df["cell_type"].map(safe_filename)
 
         # Auto-discover reachable source DGE_v3.py dirs for diagnostics/manifests/global FDR
         source_dirs = resolve_source_analysis_dirs(
@@ -4999,7 +5005,10 @@ def build_javascript():
     const { deMap, gseaMap } = computeLiveCounts(analysis, maxFdr, minLfc, gseaFdr);
 
     // Build enriched rows for this analysis (merging summary rows + live counts)
-    const rawRows = STATE.summaryRows.filter(r => !r.analysis || r.analysis === analysis);
+    const rawRows = STATE.summaryRows.filter(r => {
+      const rAnalysis = r.analysis ?? r.analysis_dir ?? r.analysis_name;
+      return !rAnalysis || String(rAnalysis) === analysis;
+    });
     const byCt = {};
     for (const r of rawRows) {
       const ctSafe = r.cell_type_safe || String(r.cell_type || "");
@@ -7334,7 +7343,10 @@ def build_javascript():
     const entry = (DATA.inspection && DATA.inspection[a] && DATA.inspection[a][ct]) || {};
 
     // Update QC badge from summary table
-    const sRow = STATE.summaryRows.find(r => (!r.analysis || r.analysis === a) && (r.cell_type_safe === ct || r.cell_type === ctLabel(ct)));
+    const sRow = STATE.summaryRows.find(r => {
+      const rAnalysis = r.analysis ?? r.analysis_dir ?? r.analysis_name;
+      return (!rAnalysis || String(rAnalysis) === a) && (r.cell_type_safe === ct || r.cell_type === ctLabel(ct));
+    });
     const badgeEl = document.getElementById("diag-qc-badge");
     badgeEl.outerHTML = `<span id="diag-qc-badge">${qcBadgeHtml(sRow ? sRow.qc_status : "—")}</span>`;
 

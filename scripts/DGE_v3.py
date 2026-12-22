@@ -2287,6 +2287,7 @@ def generate_edger_inspection(
     fit=None,
     output_dir=None,
     contrast_variable=None,
+    donor_audit=None,
 ):
     """
     Generate edgeR inspection outputs
@@ -2345,6 +2346,7 @@ def generate_edger_inspection(
         method=method,
         output_dir=output_dir,
         contrast_variable=contrast_variable,
+        donor_audit=donor_audit,
     )
 
 def generate_inspection(
@@ -2357,6 +2359,7 @@ def generate_inspection(
     method,
     output_dir=None,
     contrast_variable=None,
+    donor_audit=None,
 ):
     """
     Generate QC/inspection outputs for one cell type.
@@ -2506,6 +2509,7 @@ def generate_inspection(
             model_diagnostics=model_diagnostics,
             review_status=review_status,
             flags=flags,
+            donor_audit=donor_audit,
         )
     else:
         write_diagnostics_report(
@@ -2517,6 +2521,7 @@ def generate_inspection(
             cooks_metrics=cooks_metrics,
             review_status=review_status,
             flags=flags,
+            donor_audit=donor_audit,
         )
     # --------------------------------------------------------------
     # Summary row
@@ -2533,6 +2538,21 @@ def generate_inspection(
     )
 
 
+def _format_donor_audit_lines(donor_audit):
+    """Format donor-blocked design hygiene lines for diagnostics.txt."""
+    if not isinstance(donor_audit, dict):
+        return []
+    warning = donor_audit.get("design_warning") or "None"
+    return [
+        "",
+        "DESIGN HYGIENE",
+        f"Has replicated donors: {bool(donor_audit.get('has_replicated_donors', False))}",
+        f"Donor replicates collapsed: {bool(donor_audit.get('donor_replicates_collapsed', False))}",
+        f"Singleton unpaired donors dropped: {int(donor_audit.get('n_singleton_unpaired_donors_dropped', 0) or 0)}",
+        f"Design warning: {warning}",
+    ]
+
+
 def write_edger_diagnostics_report(
     cell_dir,
     cell_type,
@@ -2541,6 +2561,7 @@ def write_edger_diagnostics_report(
     model_diagnostics,
     review_status,
     flags,
+    donor_audit=None,
 ):
     """
     Write a human-readable `diagnostics.txt` report summarizing sample depth
@@ -2642,6 +2663,7 @@ def write_edger_diagnostics_report(
             "Flags: "
             f"{', '.join(flags) if flags else 'None'}"
         ),
+        *_format_donor_audit_lines(donor_audit),
         "",
         (
             "NOTE: DE FDR is computed per cell type; see "
@@ -3953,6 +3975,7 @@ def write_diagnostics_report(
     cooks_metrics,
     review_status,
     flags,
+    donor_audit=None,
 ):
     """Write human-readable diagnostics.txt."""
     diagnostics = [
@@ -4048,6 +4071,7 @@ def write_diagnostics_report(
             "Flags: "
             f"{', '.join(flags) if flags else 'None'}"
         ),
+        *_format_donor_audit_lines(donor_audit),
         "",
         (
             "NOTE: library-size ratio, size-factor ratio, "
@@ -4253,6 +4277,7 @@ def generate_deseq2_inspection(
     method,
     output_dir=None,
     contrast_variable=None,
+    donor_audit=None,
 ):
     """
     Generate inspection outputs for a
@@ -4309,6 +4334,7 @@ def generate_deseq2_inspection(
         method=method,
         output_dir=output_dir,
         contrast_variable=contrast_variable,
+        donor_audit=donor_audit,
     )
 
 
@@ -4898,6 +4924,7 @@ def main(argv=None):
                         method=args.method,
                         output_dir=INSPECTION_DIR,
                         contrast_variable=CONTRAST_VARIABLE,
+                        donor_audit=donor_audit,
                     )
                 elif args.method == "edger":
                     qc = generate_edger_inspection(
@@ -4909,6 +4936,7 @@ def main(argv=None):
                         fit=fit,
                         output_dir=INSPECTION_DIR,
                         contrast_variable=CONTRAST_VARIABLE,
+                        donor_audit=donor_audit,
                     )
                 else:
                     raise ValueError(f"Unknown method: {args.method}")

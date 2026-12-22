@@ -280,12 +280,17 @@ def load_summary(analysis_dir, analysis_name, annotation):
     # Backfill sanitized cell-type key for compatibility with pre-audit DGE outputs
     if "cell_type_safe" not in df.columns:
         df["cell_type_safe"] = df["cell_type"].map(safe_filename)
-    # Overwrite or prepend analysis_name with the user-supplied comparison label
-    # so colliding internal analysis names cannot merge into the same slot
+    # Overwrite or prepend analysis / analysis_name with the user-supplied
+    # comparison label so colliding internal analysis names cannot merge into
+    # the same slot and schema matches DE/GSEA long tables ("analysis").
     if "analysis_name" not in df.columns:
         df.insert(0, "analysis_name", analysis_name)
     else:
         df["analysis_name"] = analysis_name
+    if "analysis" not in df.columns:
+        df.insert(0, "analysis", analysis_name)
+    else:
+        df["analysis"] = analysis_name
     df["analysis_dir"] = analysis_name
     return df
 
@@ -339,6 +344,7 @@ def make_summary_wide(summary_long, analyses):
 
     # Identifier/design columns are not repeated as per-analysis metric columns
     id_cols = {
+        "analysis",
         "analysis_name",
         "analysis_dir",
         "method",

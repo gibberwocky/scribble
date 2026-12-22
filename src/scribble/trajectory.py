@@ -2294,6 +2294,7 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     run_trajectory(args)
+    print("Trajectory analysis complete")
 
 
 if __name__ == "__main__":
