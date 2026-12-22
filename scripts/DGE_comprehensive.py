@@ -1672,10 +1672,10 @@ def summarize_donor_replicate_collapse(design_df, manifest=None, summary_df=None
     }
 
     option_text = (
-        "applied (--collapse_donor_replicates)"
+        "APPLIED (--collapse_donor_replicates)"
         if collapse_applied is True
         else (
-            "NOT applied (--no-collapse_donor_replicates)"
+            "NOT APPLIED (--collapse_donor_replicates)"
             if collapse_applied is False
             else "status unknown (run manifest missing)"
         )
@@ -5113,13 +5113,13 @@ def build_javascript():
 
     if (dc.collapse_applied === true) {
       optPill.className = "status-pill pill-ok";
-      optPill.textContent = "APPLIED: --collapse_donor_replicates";
+      optPill.textContent = "--collapse_donor_replicates: APPLIED";
     } else if (dc.collapse_applied === false) {
       optPill.className = "status-pill pill-check";
-      optPill.textContent = "NOT APPLIED: --no-collapse_donor_replicates";
+      optPill.textContent = "--collapse_donor_replicates: NOT APPLIED";
     } else {
       optPill.className = "status-pill pill-neutral";
-      optPill.textContent = "OPTION STATUS UNKNOWN";
+      optPill.textContent = "--collapse_donor_replicates: UNKNOWN";
     }
 
     const assess = dc.assessment || {};
